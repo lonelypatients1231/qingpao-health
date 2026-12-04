@@ -6,6 +6,23 @@
 
 > ⚠️ **非官方项目**。与华为公司无关，使用的是华为运动健康网页端（[health.cloud.huawei.com](https://health.cloud.huawei.com/TrainingCamp)）的接口。数据仅存本机，不上传任何第三方服务器。
 
+## 下载安装
+
+[![Release](https://img.shields.io/github/v/release/lonelypatients1231/qingpao-health?color=FF7A45)](https://github.com/lonelypatients1231/qingpao-health/releases/latest)
+
+**直接下载 APK**：[最新版本](https://github.com/lonelypatients1231/qingpao-health/releases/latest)
+
+| 项目 | 值 |
+|---|---|
+| 包名 | `com.tricy.health` |
+| 最低系统 | Android 5.0 (API 21) |
+| 体积 | 约 750 KB |
+| 签名 | 自签名（debug key），首次安装需允许「未知来源」 |
+
+安装步骤：下载 APK → 传到手机 → 点击安装 → 允许「安装未知来源应用」→ 打开 App → 登录华为账号。
+
+> 校验文件完整性：`release/CHECKSUMS.txt` 里有 SHA256。
+
 ---
 
 ## 它解决什么问题
@@ -266,9 +283,46 @@ tricy-health-app/
 
 ## 致谢
 
-- **[Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji)** — 运动图标（MIT）
-- **[astrbot_plugin_Tricy_huawei_health](https://github.com/HuangGuaKnn/astrbot_plugin_Tricy_huawei_health)** — 华为登录态固化的关键思路（CASTGC 多路径、信任设备免密登录）
-- 华为运动健康网页端 — 数据来源
+本项目的接口逆向与登录态方案，建立在两个优秀开源项目的实践基础上。没有它们，
+我不可能这么快搞清楚华为网页端的认证链路。
+
+### [astrbot_plugin_Tricy_huawei_health](https://github.com/HuangGuaKnn/astrbot_plugin_Tricy_huawei_health)
+
+> 华为运动健康 · AstrBot 插件（MIT）
+> 把华为运动健康网页端的睡眠 / 静息心率 / HRV / 运动记录 / 跑力数据接进 AstrBot
+
+**本项目借鉴的关键经验**（来自其 `hw_auth.py` 的实机验证注释）：
+
+- 华为登录态的核心是 **session cookie（CASTGC 等），关浏览器即失效**，必须每次注入
+- `CASTGC` 需要按 `/CAS` 和 `/UnifiedIDMPortal` **两个路径各存一条**
+- 完整 Cookie 清单：`CASTGC`、`sid`、`hwid_cas_sid`、`HuaweiID_CAS_ISCASLOGIN`、`CASLOGINSITE`、`LOGINACCSITE`
+- **设备被信任时点「登录」即放行，无二次验证**——这是本项目自动续期的理论基础
+
+我的 `SessionStore.java` 里的 `CASTGC_PATHS`、`COOKIE_URLS`、以及隐藏 WebView 自动点击登录的思路，都直接源自这个项目。
+
+### [Huawei Training Camp MCP](https://github.com/trickydeath/hw-mcp)
+
+> 华为运动健康 MCP Server（MIT）
+> 把华为运动健康数据接入 Claude、Cherry Studio 等 AI 客户端
+
+**本项目借鉴的关键经验**：
+
+- **接口族区分**：`instantaneous.*` 走 `sampleSet/periodStatistics:calculate`，
+  `continuous.*` 与睡眠记录走 `healthRecords/periodStatistics:calculate`
+- **时间单位不一致**：活动 `startTime` 为毫秒，睡眠记录为纳秒
+- 运动详情的数据结构：`activitySummary.dataSummary[]` 按 `dataTypeName` 分组，
+  采样在 `details[]` / `detailData[]` 的 `samplePoints[]`
+- 安全边界原则：不绕过验证码与二次验证，只使用用户本人正常登录产生的凭据
+
+我的 `Api.java` 里两套端点的分流、时间戳换算逻辑，来自对它的代码与文档的研读。
+
+### 其他
+
+- **[Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji)** — 高清运动图标（MIT），共 12 个
+- **华为运动健康网页端** — 数据来源
+
+> 以上两个项目均为 MIT 协议。本项目的实现是独立编写的 Java/JavaScript 代码，
+> 未直接复制其源码，但算法思路与接口约定受益于它们的公开记录。
 
 ---
 
