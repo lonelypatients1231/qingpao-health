@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>轻跑</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- 顶栏 -->
+  <header class="topbar">
+    <div class="title">轻跑<br><span class="sub" id="subline">华为运动健康 · 本地数据</span></div>
+    <span class="chip" id="authChip" onclick="P.login()">未登录</span>
+    <span class="chip" id="refreshBtn" onclick="reloadAll()">刷新</span>
+  </header>
+
+  <!-- ============ 首页 · 总览 ============ -->
+  <main id="page-home" class="page">
+    <div id="wxChip"></div>
+    <div id="readinessDetail" class="hidden"></div>
+    <div id="homeBody">
+      <div class="empty"><div class="big">📊</div>正在加载…</div>
+    </div>
+  </main>
+
+  <!-- ============ 睡眠 ============ -->
+  <main id="page-sleep" class="page hidden">
+    <div id="sleepList"></div>
+    <div id="sleepDetail" class="hidden"></div>
+  </main>
+
+  <!-- ============ 运动 ============ -->
+  <main id="page-sport" class="page hidden">
+    <div id="sportList"></div>
+    <div id="sportDetail" class="hidden"></div>
+  </main>
+
+  <!-- ============ AI 问答 ============ -->
+  <main id="page-ai" class="page hidden">
+    <div class="section" style="padding-top:8px">
+      <div class="chatwrap">
+        <div class="aihead">
+          <button class="aihead-btn" onclick="P.openAiSheet()" aria-label="设置">⚙</button>
+        </div>
+        <div class="chatlog" id="chatLog"></div>
+        <div class="starter" id="aiStarter"></div>
+        <div class="chatin">
+          <textarea id="chatInput" placeholder="问点什么…（Enter 发送）" rows="1"></textarea>
+          <button class="sendbtn" id="sendBtn" onclick="sendChat()">➤</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ============ 我的 / 设置 ============ -->
+  <main id="page-me" class="page hidden">
+    <div id="meBody"></div>
+  </main>
+
+  <!-- 底部导航 -->
+  <div id="selBar" class="selbar hidden"></div>
+  <nav class="tabbar">
+    <div class="tab on" data-p="home" onclick="go('home')"><span class="ic">🏠</span>总览</div>
+    <div class="tab" data-p="sleep" onclick="go('sleep')"><span class="ic">🌙</span>睡眠</div>
+    <div class="tab" data-p="sport" onclick="go('sport')"><span class="ic">🏃</span>运动</div>
+    <div class="tab" data-p="ai" onclick="go('ai')"><span class="ic">🤖</span>AI 问答<span class="dot hidden" id="aiDot"></span></div>
+    <div class="tab" data-p="me" onclick="go('me')"><span class="ic">⚙️</span>我的</div>
+  </nav>
+
+</div>
+
+<script src="icons.js"></script>
+<script src="chart.js"></script>
+<script src="kb.js"></script>
+<script src="plan.js"></script>
+<script src="score.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,78 @@
+# ---------- 构建产物 ----------
+build/
+*.apk
+*.ap_
+*.dex
+*.class
+*.o
+*.zip
+!gradle-wrapper.zip
+
+# 编译中间文件
+obj/
+gen/
+dex/
+res.zip
+base.apk
+unsigned.apk
+aligned.apk
+
+# ---------- 签名与密钥（绝不能提交）----------
+*.keystore
+*.jks
+*.p12
+*.pfx
+debug.keystore
+release.keystore
+keystore.properties
+signing.properties
+
+# ---------- 本地配置 / 凭据 ----------
+local.properties
+.env
+.env.*
+*.local
+secrets.properties
+credentials.json
+token.txt
+
+# ---------- 测试临时文件 ----------
+test/*.class
+test/**/*.class
+*.test.log
+coverage/
+.nyc_output/
+
+# ---------- 编辑器 / 系统 ----------
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*.orig
+*.rej
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 依赖 ----------
+node_modules/
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# ---------- 日志与临时 ----------
+*.log
+logs/
+tmp/
+temp/
+.cache/
+
+# ---------- 个人数据（防止误传）----------
+*.fit
+*.tcx
+*.gpx
+tricy-log-*.txt
+
+# 但 release 目录下的正式发布包要提交
+!release/*.apk

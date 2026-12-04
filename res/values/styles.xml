@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 与 App 深色主题一致的对话框样式（替代系统默认灰底弹窗） -->
+    <style name="TricyDialog" parent="@android:style/Theme.Material.Dialog.NoActionBar">
+        <item name="android:windowBackground">@drawable/dialog_bg</item>
+        <item name="android:colorBackground">#141B25</item>
+        <item name="android:textColorPrimary">#F2F6FB</item>
+        <item name="android:textColorSecondary">#9BA8B8</item>
+        <item name="android:textColorTertiary">#64707F</item>
+        <item name="android:colorAccent">#FF7A45</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowMinWidthMajor">86%</item>
+        <item name="android:windowMinWidthMinor">86%</item>
+        <item name="android:windowCloseOnTouchOutside">true</item>
+    </style>
+</resources>
