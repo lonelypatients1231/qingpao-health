@@ -644,6 +644,30 @@ function runTests(){
       ok(/HttpOnly/.test(src) || /HttpOnly/.test(m8), '说明 HttpOnly 读不到');
       ok(/真正权威的判断是原生侧/.test(src), '指明正确判断来源');
 
+      console.log('--- 5g) 更新检测 ---');
+      const m11 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
+      const upSrc = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/Updater.java'),'utf8');
+      ok(/checkUpdate/.test(m11), '桥接检查更新');
+      ok(/api\.github\.com\/repos/.test(m11), '请求 GitHub Releases API');
+      ok(/downloadUpdate/.test(m11), '桥接下载更新');
+      ok(/appVersion/.test(m11), '暴露当前版本');
+      ok(/lonelypatients1231\/qingpao-health/.test(upSrc), '仓库地址正确');
+      ok(/isNewer/.test(upSrc), '有版本比较');
+      ok(/1\.10\.0/.test(upSrc) || /语义化比较/.test(upSrc), '注释说明不能字符串比');
+      ok(/canRequestPackageInstalls|canInstall/.test(upSrc), '检查安装权限');
+      ok(/MANAGE_UNKNOWN_APP_SOURCES/.test(upSrc), '引导开启未知来源');
+      ok(/sdcard\/Download/.test(upSrc), '下载到 Download 目录');
+
+      // 前端
+      ok(/checkUpdate: function/.test(src), '前端检查更新方法');
+      ok(/downloadUpdate: function/.test(src), '前端下载方法');
+      ok(/发现新版本/.test(src), '有更新时提示');
+      ok(/已是最新版本/.test(src), '无更新时提示');
+      ok(/autoCheckUpdate/.test(src), '启动自动检查');
+      ok(/24 \* 3600 \* 1000/.test(src), '每天最多检查一次');
+      ok(/检查更新/.test(src), '界面有入口');
+      ok(/curVersion/.test(src), '显示当前版本');
+
       console.log('--- 5f) 续期单例锁 + 纯后台登录 ---');
       const m10 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
       ok(/private boolean renewing = false/.test(m10), '续期单例标志');

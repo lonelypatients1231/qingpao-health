@@ -700,6 +700,114 @@ public class MainActivity extends Activity {
         }
 
         /** 打开内置登录浏览器。 */
+        /** 当前版本号（给页面显示/比对用） */
+        @JavascriptInterface public String appVersion() {
+            return Logger.BuildInfo.version(MainActivity.this);
+        }
+
+        /**
+         * 检查 GitHub 更新。
+         * 直接请求 Releases API，比较 tag 里的版本号。
+         * 网络操作放后台线程，结果回主线程 deliver。
+         */
+        @JavascriptInterface public void checkUpdate(final String id) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    JSONObject r = new JSONObject();
+                    try {
+                        String cur = Logger.BuildInfo.version(MainActivity.this);
+                        r.put("current", cur);
+
+                        java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new java.net.URL("https://api.github.com/repos/"
+                                + Updater.REPO + "/releases/latest").openConnection();
+                        c.setConnectTimeout(12000);
+                        c.setReadTimeout(15000);
+                        c.setRequestProperty("Accept", "application/vnd.github+json");
+                        c.setRequestProperty("User-Agent", "Qingpao-Health/" + cur);
+
+                        int code = c.getResponseCode();
+                        Logger.i("Update", "检查更新 HTTP " + code);
+                        if (code != 200) {
+                            r.put("ok", false);
+                            r.put("error", "网络返回 " + code);
+                            deliver(id, r.toString());
+                            return;
+                        }
+                        java.io.InputStream in = c.getInputStream();
+                        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[4096];
+                        int n;
+                        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                        in.close();
+
+                        JSONObject o = new JSONObject(bo.toString("UTF-8"));
+                        String tag = o.optString("tag_name", "");
+                        String remote = tag.replaceAll("^[vV]", "").trim();
+                        String notes = o.optString("body", "");
+                        String page = o.optString("html_url", "");
+
+                        r.put("ok", true);
+                        r.put("latest", remote);
+                        r.put("tag", tag);
+                        r.put("notes", notes.length() > 2000 ? notes.substring(0, 2000) : notes);
+                        r.put("page", page);
+
+                        // 找 APK 附件
+                        String apkUrl = null, apkName = null;
+                        JSONArray assets = o.optJSONArray("assets");
+                        if (assets != null) {
+                            for (int i = 0; i < assets.length(); i++) {
+                                JSONObject a = assets.optJSONObject(i);
+                                if (a == null) continue;
+                                String nm = a.optString("name", "");
+                                if (nm.endsWith(".apk")) {
+                                    apkUrl = a.optString("browser_download_url", null);
+                                    apkName = nm;
+                                    break;
+                                }
+                            }
+                        }
+                        r.put("apkUrl", apkUrl == null ? "" : apkUrl);
+                        r.put("apkName", apkName == null ? "" : apkName);
+                        r.put("hasUpdate", Updater.isNewer(remote, cur));
+                        Logger.i("Update", "当前=" + cur + " 远端=" + remote
+                                + " 有更新=" + Updater.isNewer(remote, cur));
+                    } catch (Exception e) {
+                        Logger.e("Update", "检查更新失败", e);
+                        try { r.put("ok", false); r.put("error", msg(e)); } catch (Exception ignore) { }
+                    }
+                    deliver(id, r.toString());
+                }
+            }, "tricy-update").start();
+        }
+
+        /** 下载并安装更新 APK */
+        @JavascriptInterface public void downloadUpdate(final String url, final String name, final String id) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    JSONObject r = new JSONObject();
+                    try {
+                        String path = Updater.download(MainActivity.this, url,
+                                (name == null || name.isEmpty()) ? "Qingpao-Health-update.apk" : name);
+                        if (path != null) {
+                            r.put("ok", true);
+                            r.put("path", path);
+                            Logger.i("Update", "下载完成: " + path);
+                            Updater.install(MainActivity.this, new java.io.File(path));
+                        } else {
+                            r.put("ok", false);
+                            r.put("error", "下载失败");
+                        }
+                    } catch (Exception e) {
+                        Logger.e("Update", "下载失败", e);
+                        try { r.put("ok", false); r.put("error", msg(e)); } catch (Exception ignore) { }
+                    }
+                    deliver(id, r.toString());
+                }
+            }, "tricy-update-dl").start();
+        }
+
         /**
          * 纯后台登录：不打开任何界面，用隐藏 WebView 走完 CAS 流程。
          * 成功则直接写入 token 并通知前端；失败则回调需要人工介入。
