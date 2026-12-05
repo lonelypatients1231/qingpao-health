@@ -28,6 +28,13 @@ function call(name, args){
 }
 // 异步取数：后台线程，不阻塞界面
 /** 写一条调试日志（到原生日志系统，可在「我的 → 调试日志」看） */
+function curVersion(){
+  try{
+    if(has() && window.TricyBridge.appVersion) return window.TricyBridge.appVersion() || '—';
+  }catch(e){}
+  return '—';
+}
+
 function jlog(level, tag, msg){
   try{
     if(has() && window.TricyBridge.logWrite) window.TricyBridge.logWrite(level, tag, String(msg));
@@ -2961,6 +2968,10 @@ function renderMe(){
       '<div class="ai-main"><div class="ai-t">调试日志</div>' +
       '<div class="ai-s">记录取数/登录过程，可导出，3 天后自动清理</div></div>' +
       '<span class="ai-arr">›</span></div>');
+    h.push('<div class="act-item" onclick="P.checkUpdate(true)">' +
+      '<div class="ai-main"><div class="ai-t">检查更新</div>' +
+      '<div class="ai-s" id="verLine">当前版本 ' + esc(curVersion()) + '</div></div>' +
+      '<span class="ai-arr">›</span></div>');
     if(credOk){
       h.push('<div class="act-item" onclick="P.clearCred()">' +
         '<div class="ai-main"><div class="ai-t">清除保存的密码</div>' +
@@ -4436,6 +4447,32 @@ window.readinessBreakdown = readinessBreakdown;
 window.readinessAdvice = readinessAdvice;
 window.setVH = setVH;
 
+/**
+ * 启动时静默检查更新：每天最多一次，不打扰用户，
+ * 有更新才在顶部提示条显示（不弹窗）。
+ */
+function autoCheckUpdate(){
+  try{
+    if(!has()) return;
+    var last = Number(gs('lastUpdateCheck', '0')) || 0;
+    if(Date.now() - last < 24 * 3600 * 1000) return;   // 24 小时内不重复
+    ss('lastUpdateCheck', String(Date.now()));
+    var id = 'uc' + (++asyncSeq);
+    asyncWaiters[id] = {
+      resolve: function(r){
+        try{
+          if(r && r.ok && r.hasUpdate){
+            showRefreshTip('发现新版本 ' + r.latest + '，可到「我的 → 检查更新」升级');
+          }
+        }catch(e){}
+      },
+      reject: function(){}
+    };
+    try{ window.TricyBridge.checkUpdate(id); }catch(e){ delete asyncWaiters[id]; }
+    setTimeout(function(){ if(asyncWaiters[id]) delete asyncWaiters[id]; }, 30000);
+  }catch(e){}
+}
+
 // 前端异常也写进日志，方便排查
 try{
   window.addEventListener('error', function(ev){
@@ -4467,10 +4504,30 @@ window.fmtMinShort = fmtMinShort;
 window.parseSamples = parseSamples;
 window.normAct = normAct;
 window.P = {
+  /**
+   * 登录入口：先尝试纯后台静默登录（不打扰用户），
+   * 失败（需要验证码/密码）才打开可见的登录页。
+   */
   login: function(){
-    if(!has()){ alert('不在 App 里运行'); return; }
-    try{ window.TricyBridge.login(); }
-    catch(e){ alert('打开登录页失败'); }
+    if(!has()){ try{ window.TricyBridge.login(); }catch(e){} return; }
+    toast2('正在后台登录…');
+    var id = 'b' + (++asyncSeq);
+    var p = new Promise(function(resolve){
+      asyncWaiters[id] = { resolve: resolve, reject: function(){ resolve(null); } };
+      try{ window.TricyBridge.backgroundLogin(id); }
+      catch(e){ delete asyncWaiters[id]; resolve(null); }
+      setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 90000);
+    });
+    p.then(function(r){
+      if(r && r.ok){
+        toast2('已自动登录');
+        reloadAll(true);
+        setTimeout(renderMe, 800);
+      } else {
+        // 后台搞不定 → 打开可见登录页
+        try{ window.TricyBridge.login(); }catch(e){}
+      }
+    });
   },
   logout: function(){
     try{ if(has() && window.TricyBridge.sessionClear) window.TricyBridge.sessionClear(); }catch(e){}
@@ -4637,6 +4694,68 @@ window.P = {
    * 而 CASTGC 是 HttpOnly，JS 永远读不到 → 显示 false 属正常，
    * 真正权威的判断是原生侧 sessionStatus().hasSso。
    */
+  /** 当前版本（原生读 package 信息） */
+  /** 检查 GitHub 是否有新版本 */
+  checkUpdate: function(manual){
+    if(!has()){ if(manual) toast2('不在 App 内'); return; }
+    if(manual) toast2('正在检查更新…');
+    var id = 'u' + (++asyncSeq);
+    var p = new Promise(function(resolve){
+      asyncWaiters[id] = { resolve: resolve, reject: function(){ resolve(null); } };
+      try{ window.TricyBridge.checkUpdate(id); }
+      catch(e){ delete asyncWaiters[id]; resolve(null); }
+      setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 30000);
+    });
+    p.then(function(r){
+      if(!r || !r.ok){
+        if(manual) toast2('检查失败：' + ((r && r.error) || '网络异常'));
+        return;
+      }
+      if(!r.hasUpdate){
+        if(manual) toast2('已是最新版本 ' + r.current);
+        return;
+      }
+      // 有新版本 → 弹确认
+      var notes = String(r.notes || '').split('\n').filter(function(x){ return x.trim(); }).slice(0, 8).join('\n');
+      openConfirm('发现新版本 ' + r.latest,
+        '当前版本 ' + r.current + ' → 最新 ' + r.latest + '\n\n' +
+        (notes ? notes + '\n\n' : '') +
+        (r.apkUrl ? '点「立即更新」会下载并安装。' : '未找到安装包，请到 GitHub 页面下载。'),
+        r.apkUrl ? '立即更新' : '去下载页',
+        function(){
+          if(r.apkUrl){
+            P.downloadUpdate(r.apkUrl, r.apkName);
+          } else if(r.page){
+            try{ window.open(r.page, '_blank'); }catch(e){}
+          }
+        });
+    });
+  },
+  /** 下载并安装更新 */
+  downloadUpdate: function(url, name){
+    toast2('开始下载…');
+    var id = 'd' + (++asyncSeq);
+    var p = new Promise(function(resolve){
+      asyncWaiters[id] = { resolve: resolve, reject: function(){ resolve(null); } };
+      try{ window.TricyBridge.downloadUpdate(url, name || '', id); }
+      catch(e){ delete asyncWaiters[id]; resolve(null); }
+      setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 180000);
+    });
+    p.then(function(r){
+      if(r && r.ok){
+        toast2('下载完成，正在安装…');
+        setTimeout(function(){
+          openConfirm('安装更新',
+            '安装包已保存到：\n' + r.path + '\n\n' +
+            '若没有自动弹出安装界面，请到手机「Download」目录手动点击该文件。\n' +
+            '（首次需要在系统设置里允许「安装未知来源应用」）',
+            '知道了', function(){});
+        }, 1200);
+      } else {
+        toast2('下载失败：' + ((r && r.error) || '网络异常'));
+      }
+    });
+  },
   /** 调试日志：查看 / 导出 / 清空 */
   showLog: function(){
     if(!has()){ toast2('不在 App 内，无法读取日志'); return; }
@@ -4906,6 +5025,7 @@ function bindViewport(){
   // 首次渲染后再量一次（此时 tabbar 已布局完成）
   setTimeout(setVH, 60);
   setTimeout(setVH, 300);
+  setTimeout(autoCheckUpdate, 4000);
   var on = function(target, ev, fn){
     if(target && typeof target.addEventListener === 'function') target.addEventListener(ev, fn);
   };

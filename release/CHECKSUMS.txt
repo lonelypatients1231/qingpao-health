@@ -1,9 +1,8 @@
-# 轻跑 v5.5.0 发布包校验
-# 生成时间: 2026-12-04 18:50:39 CST
+# 轻跑 v6.1.0 发布包校验
+# 生成时间: 2026-12-05 10:19:29
 # 包名: com.tricy.health
-# versionCode: 57
-# versionName: 5.5.0
+# versionCode: 63
+# versionName: 6.1.0
 # minSdk: 21 (Android 5.0)
-# 签名 SHA256: 17:FA:C8:87:63:6B:0D:92:3C:C4:49:80:D0:C7:3C:1E:E8:D9:BD:EE:50:EA:CB:A1:67:A6:29:E3:4A:BC:10:EB
 
-4a35c1fdbcd89e816cbcc4af93d005af78a8f78ae64df237cd5317ef59701a54  Qingpao-Health-v5.5.0.apk
+b3ccf6e0cedf319348d6b19a39a5e9ea36d3d30cbd34727511ca9310697350c3  Qingpao-Health-v6.1.0.apk

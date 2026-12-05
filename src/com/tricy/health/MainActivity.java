@@ -205,6 +205,14 @@ public class MainActivity extends Activity {
     @SuppressWarnings("unused")
     private Bridge bridge;
 
+    // 续期单例锁：避免同时开多个探测 WebView（日志里出现过 3 个并发，
+    // 互相干扰、部分超时，还会让华为风控察觉异常）
+    private boolean renewing = false;
+    private final java.util.List<RenewCallback> renewWaiters =
+            new java.util.ArrayList<RenewCallback>();
+    private final android.os.Handler renewHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
     /**
      * 静默续期：在当前页面（已带 Cookie）里访问 TrainingCamp，
      * 华为若认可 SSO 票据会直接下发 accessToken，全程无界面、无输入。
@@ -230,7 +238,22 @@ public class MainActivity extends Activity {
      *  2) 没 refresh_token → 用 Cookie 让隐藏 WebView 静默换（主要路径）
      */
     private void renewTokenAsync(final RenewCallback cb) {
+        // 统一保证主线程：调用方可能来自 JS Bridge 的后台线程，
+        // 在那里创建 WebView 会抛 "Calling methods on another thread than the UI thread"。
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { renewTokenAsync(cb); }
+            });
+            return;
+        }
         // ① refresh_token
+        // 已有续期在跑 → 挂到等待队列，复用同一次结果
+        if (renewing) {
+            Logger.i("Renew", "已有续期在进行，加入等待队列");
+            renewWaiters.add(cb);
+            return;
+        }
+        renewing = true;
         final String rt = SessionStore.refreshToken(this);
         Logger.i("Renew", "续期开始，refresh_token=" + (rt != null && rt.length() > 10 ? "有" : "无"));
         if (rt != null && rt.length() > 10) {
@@ -247,7 +270,7 @@ public class MainActivity extends Activity {
                     final String ft = tok;
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
-                            if (ft != null) { cb.done(ft); }
+                            if (ft != null) { finishRenew(ft); }
                             else { silentRenewAsync(cb); }
                         }
                     });
@@ -255,8 +278,40 @@ public class MainActivity extends Activity {
             }).start();
         } else {
             // ② Cookie
-            silentRenewAsync(cb);
+            silentRenewAsync(wrapFinish());
         }
+    }
+
+    /** 包装回调：统一走 finishRenew 释放锁并通知所有等待者 */
+    private RenewCallback wrapFinish() {
+        return new RenewCallback() {
+            @Override public void done(String t) { finishRenew(t); }
+        };
+    }
+
+    /**
+     * 续期结束：释放锁，通知所有等待者。
+     * 幂等：超时和异常可能同时触发，重复调用不能重复回调或二次释放。
+     */
+    private void finishRenew(String token) {
+        if (!renewing) {
+            Logger.i("Renew", "重复的 finishRenew 已忽略");
+            return;
+        }
+        renewing = false;
+        final String t = token;
+        final java.util.List<RenewCallback> list =
+                new java.util.ArrayList<RenewCallback>(renewWaiters);
+        renewWaiters.clear();
+        Logger.i("Renew", "续期结束 result=" + (t != null && t.length() > 20 ? "成功" : "失败")
+                + " 等待者=" + list.size());
+        renewHandler.post(new Runnable() {
+            @Override public void run() {
+                for (RenewCallback c : list) {
+                    try { c.done(t); } catch (Exception ignore) { }
+                }
+            }
+        });
     }
 
     /** 是否华为相关域名（这些必须在 App 内置 WebView 里打开） */
@@ -339,7 +394,7 @@ public class MainActivity extends Activity {
                                         if (tok != null && tok.length() > 20) {
                                             Logger.i("Renew", "静默续期成功 len=" + tok.length());
                                             cleanup(probe);
-                                            cb.done(tok);
+                                            finishRenew(tok);
                                         } else {
                                             // ⚠️ 关键：页面没有 token，不代表登录态无效。
                                             // 实测：TrainingCamp 打开后只是「首页 + 一个登录按钮」，
@@ -368,15 +423,15 @@ public class MainActivity extends Activity {
                 @Override public void run() {
                     if (finished[0]) return;
                     finished[0] = true;
-                    Logger.w("Renew", "静默续期超时（22s 内没拿到 token）");
+                    Logger.w("Renew", "静默续期超时（60s 内没拿到 token）");
                     Logger.w("Renew", "提示：可能探测页未被华为认可，或 JS 回调未返回");
                     cleanup(probe);
-                    cb.done(null);
+                    finishRenew(null);
                 }
-            }, 22000);
+            }, 60000);
         } catch (Exception e) {
             Logger.e("Renew", "静默续期异常", e);
-            cb.done(null);
+            finishRenew(null);
         }
     }
 
@@ -409,63 +464,160 @@ public class MainActivity extends Activity {
      *
      * 点完轮询等待 token（最多 ~10 秒）。
      */
+    /**
+     * 在探测页里推进登录流程。
+     *
+     * 关键：分三种页面状态处理，不能一律「找登录按钮点」——
+     *  ① TrainingCamp 首页    → 点「登录」按钮
+     *  ② CAS 账号密码表单     → 自动填入已保存的账号密码并提交
+     *  ③ 验证码 / 二次验证     → 无法自动化，如实报告需要人工
+     *
+     * 之前只处理了 ①，遇到 ② 就空点 8 轮（日志里 round=2..8 全是 clicked 但没用）。
+     */
     private void clickLoginInProbe(final android.webkit.WebView probe,
                                    final RenewCallback cb, final int round) {
-        if (round > 10) {
-            Logger.w("Renew", "点了登录仍无 token，放弃（round=" + round + "）");
+        if (round > 12) {
+            Logger.w("Renew", "登录流程推进失败，放弃（round=" + round + "）");
             cleanup(probe);
-            cb.done(null);
+            finishRenew(null);
             return;
         }
+        // ① 先查 token（可能已经拿到）
+        probe.evaluateJavascript(
+            "(function(){try{var t=sessionStorage.getItem('accessToken');"
+          + "return t&&t.trim()?t.trim():'';}catch(e){return '';}})()",
+            new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String raw) {
+                    String tok = unquote(raw);
+                    if (tok != null && tok.length() > 20) {
+                        Logger.i("Renew", "拿到 token len=" + tok.length());
+                        cleanup(probe);
+                        finishRenew(tok);
+                        return;
+                    }
+                    // ② 识别页面类型并推进
+                    stepProbe(probe, cb, round);
+                }
+            });
+    }
+
+    /** 判断当前页面处于哪一步，并做对应操作 */
+    private void stepProbe(final android.webkit.WebView probe,
+                           final RenewCallback cb, final int round) {
+        // 用单行 JS（避免长字符串拼接漏掉逗号/括号导致整个 IIFE 语法错误，
+        // 那样 evaluateJavascript 会返回 null —— 5.7.0 的 "探测 round=N → null" 就是这个原因）
         String js =
-            "(function(){try{" +
-            "  var texts=['登录','登 录','立即登录','Log in','Sign in'];" +
-            "  var cand=[].slice.call(document.querySelectorAll('button,a,div,span'))" +
-            "    .filter(function(e){" +
-            "      if(!e||e.offsetParent===null) return false;" +
-            "      var t=(e.innerText||e.value||'').trim();" +
-            "      if(!t) return false;" +
-            "      for(var i=0;i<texts.length;i++) if(t===texts[i]) return true;" +
-            "      return false;" +
-            "    });" +
-            "  if(!cand.length) return 'none';" +
-            // 挑最大的按钮（主 CTA）
-            "  cand.sort(function(a,b){return (b.offsetWidth*b.offsetHeight)-(a.offsetWidth*a.offsetHeight);});" +
-            "  cand[0].click();" +
-            "  return 'clicked';" +
-            "}catch(e){return 'err:'+e.message;}})()";
+            "(function(){try{"
+          + "var d=document,inps=[].slice.call(d.querySelectorAll('input'));"
+          + "try{for(var fi=0;fi<d.querySelectorAll('iframe').length;fi++){"
+          + "try{var fr=d.querySelectorAll('iframe')[fi],cd=fr.contentDocument;"
+          + "if(cd)inps=inps.concat([].slice.call(cd.querySelectorAll('input')));}catch(e){}}}catch(e){}"
+          + "var pw=null,ac=null,i;"
+          + "for(i=0;i<inps.length;i++){var b=inps[i],t=(b.type||'').toLowerCase();"
+          + "if(!pw&&t==='password'){pw=b;continue;}"
+          + "if(!ac&&(t==='text'||t==='tel'||t==='email'||t==='number')&&!b.readOnly){ac=b;}}"
+          + "if(pw&&ac)return 'form';"
+          + "var bt=d.body?d.body.innerText:'';"
+          + "if(/验证码/.test(bt)&&bt.indexOf('密码')<0)return 'verify';"
+          + "var texts=['登录','登 录','立即登录','Log in','Sign in'],cands=[],els=d.querySelectorAll('button,a,div,span');"
+          + "for(i=0;i<els.length;i++){var e=els[i];"
+          + "if(!e)continue;"
+          + "var v=(e.innerText||e.textContent||e.value||'').trim();if(!v)continue;"
+          + "for(var j=0;j<texts.length;j++){if(v===texts[j]){cands.push(e);break;}}}"
+          + "if(cands.length){cands.sort(function(a,b){return (b.offsetWidth*b.offsetHeight)-(a.offsetWidth*a.offsetHeight);});"
+          + "cands[0].click();return 'clicked';}"
+          + "return 'wait:'+inps.length+'inp/'+d.querySelectorAll('iframe').length+'ifr';"
+          + "}catch(e){return 'err:'+e.message;}})()";
         try {
             probe.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
                 @Override public void onReceiveValue(String raw) {
                     String r = unquote(raw);
-                    Logger.i("Renew", "点击登录 round=" + round + " → " + r);
-                    // 等一会儿再查 token（CAS 跳转需要时间）
-                    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-                        new Runnable() {
-                            @Override public void run() {
-                                probe.evaluateJavascript(
-                                    "(function(){try{var t=sessionStorage.getItem('accessToken');"
-                                  + "return t&&t.trim()?t.trim():'';}catch(e){return '';}})()",
-                                    new android.webkit.ValueCallback<String>() {
-                                        @Override public void onReceiveValue(String raw2) {
-                                            String tok = unquote(raw2);
-                                            if (tok != null && tok.length() > 20) {
-                                                Logger.i("Renew", "点击后拿到 token len=" + tok.length());
-                                                cleanup(probe);
-                                                cb.done(tok);
-                                            } else {
-                                                clickLoginInProbe(probe, cb, round + 1);
-                                            }
-                                        }
-                                    });
-                            }
-                        }, 1500);
+                    Logger.i("Renew", "探测 round=" + round + " → " + r);
+                    if ("form".equals(r)) {
+                        fillProbeForm(probe, cb, round);
+                    } else if ("verify".equals(r)) {
+                        Logger.w("Renew", "需要短信验证码，无法自动化");
+                        cleanup(probe);
+                        finishRenew(null);
+                    } else {
+                        retryProbe(probe, cb, round);
+                    }
                 }
             });
         } catch (Exception e) {
             cleanup(probe);
-            cb.done(null);
+            finishRenew(null);
         }
+    }
+
+    /** 在探测页的账号密码表单里填入已保存凭据并提交 */
+    private void fillProbeForm(final android.webkit.WebView probe,
+                               final RenewCallback cb, final int round) {
+        final String[] cred = CredentialStore.load(this);
+        if (cred == null || cred[0] == null || cred[0].isEmpty()
+                || cred[1] == null || cred[1].isEmpty()) {
+            Logger.w("Renew", "遇到登录表单，但没有已保存的账号密码");
+            cleanup(probe);
+            finishRenew(null);
+            return;
+        }
+        String acc = esc(cred[0]);
+        String pwd = esc(cred[1]);
+        String js =
+            "(function(){try{"
+          + "var d=document,inps=[].slice.call(d.querySelectorAll('input'));"
+          + "try{var ifs=d.querySelectorAll('iframe');"
+          + "for(var fi=0;fi<ifs.length;fi++){try{var cd=ifs[fi].contentDocument;"
+          + "if(cd)inps=inps.concat([].slice.call(cd.querySelectorAll('input')));}catch(e){}}}catch(e){}"
+          + "var pw=null,ac=null,i;"
+          + "for(i=0;i<inps.length;i++){var b=inps[i],t=(b.type||'').toLowerCase();"
+          + "if(!pw&&t==='password'){pw=b;continue;}"
+          + "if(!ac&&(t==='text'||t==='tel'||t==='email'||t==='number')&&!b.readOnly){ac=b;}}"
+          + "if(!pw||!ac)return 'noform';"
+          + "function set(el,val){el.focus();el.value=val;"
+          + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+          + "el.dispatchEvent(new Event('change',{bubbles:true}));"
+          + "el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));}"
+          + "set(ac,'" + acc + "');set(pw,'" + pwd + "');"
+          + "var btns=[],els=d.querySelectorAll('button,a,div,span'),texts=['登录','登 录','立即登录','确定','Log in','Sign in'];"
+          + "for(i=0;i<els.length;i++){var e=els[i];if(!e)continue;"
+          + "var v=(e.innerText||e.textContent||e.value||'').trim();if(!v)continue;"
+          + "for(var j=0;j<texts.length;j++){if(v===texts[j]){btns.push(e);break;}}}"
+          + "if(!btns.length)return 'filled_no_button';"
+          + "btns[0].click();return 'submitted';"
+          + "}catch(e){return 'err:'+e.message;}})()";
+        try {
+            probe.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String raw) {
+                    Logger.i("Renew", "自动填表 round=" + round + " → " + unquote(raw));
+                    retryProbe(probe, cb, round);
+                }
+            });
+        } catch (Exception e) {
+            cleanup(probe);
+            finishRenew(null);
+        }
+    }
+
+    /** JS 字符串字面量转义（防注入、防引号破坏语法） */
+    private static String esc(String v) {
+        if (v == null) return "";
+        return v.replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+                .replace("</", "<\\/");
+    }
+
+    /** 等一会儿再进入下一轮 */
+    private void retryProbe(final android.webkit.WebView probe,
+                            final RenewCallback cb, final int round) {
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+            new Runnable() {
+                @Override public void run() {
+                    clickLoginInProbe(probe, cb, round + 1);
+                }
+            }, 1500);
     }
 
     private static void cleanup(android.webkit.WebView v) {
@@ -548,6 +700,142 @@ public class MainActivity extends Activity {
         }
 
         /** 打开内置登录浏览器。 */
+        /** 当前版本号（给页面显示/比对用） */
+        @JavascriptInterface public String appVersion() {
+            return Logger.BuildInfo.version(MainActivity.this);
+        }
+
+        /**
+         * 检查 GitHub 更新。
+         * 直接请求 Releases API，比较 tag 里的版本号。
+         * 网络操作放后台线程，结果回主线程 deliver。
+         */
+        @JavascriptInterface public void checkUpdate(final String id) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    JSONObject r = new JSONObject();
+                    try {
+                        String cur = Logger.BuildInfo.version(MainActivity.this);
+                        r.put("current", cur);
+
+                        java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new java.net.URL("https://api.github.com/repos/"
+                                + Updater.REPO + "/releases/latest").openConnection();
+                        c.setConnectTimeout(12000);
+                        c.setReadTimeout(15000);
+                        c.setRequestProperty("Accept", "application/vnd.github+json");
+                        c.setRequestProperty("User-Agent", "Qingpao-Health/" + cur);
+
+                        int code = c.getResponseCode();
+                        Logger.i("Update", "检查更新 HTTP " + code);
+                        if (code != 200) {
+                            r.put("ok", false);
+                            r.put("error", "网络返回 " + code);
+                            deliver(id, r.toString());
+                            return;
+                        }
+                        java.io.InputStream in = c.getInputStream();
+                        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[4096];
+                        int n;
+                        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                        in.close();
+
+                        JSONObject o = new JSONObject(bo.toString("UTF-8"));
+                        String tag = o.optString("tag_name", "");
+                        String remote = tag.replaceAll("^[vV]", "").trim();
+                        String notes = o.optString("body", "");
+                        String page = o.optString("html_url", "");
+
+                        r.put("ok", true);
+                        r.put("latest", remote);
+                        r.put("tag", tag);
+                        r.put("notes", notes.length() > 2000 ? notes.substring(0, 2000) : notes);
+                        r.put("page", page);
+
+                        // 找 APK 附件
+                        String apkUrl = null, apkName = null;
+                        JSONArray assets = o.optJSONArray("assets");
+                        if (assets != null) {
+                            for (int i = 0; i < assets.length(); i++) {
+                                JSONObject a = assets.optJSONObject(i);
+                                if (a == null) continue;
+                                String nm = a.optString("name", "");
+                                if (nm.endsWith(".apk")) {
+                                    apkUrl = a.optString("browser_download_url", null);
+                                    apkName = nm;
+                                    break;
+                                }
+                            }
+                        }
+                        r.put("apkUrl", apkUrl == null ? "" : apkUrl);
+                        r.put("apkName", apkName == null ? "" : apkName);
+                        r.put("hasUpdate", Updater.isNewer(remote, cur));
+                        Logger.i("Update", "当前=" + cur + " 远端=" + remote
+                                + " 有更新=" + Updater.isNewer(remote, cur));
+                    } catch (Exception e) {
+                        Logger.e("Update", "检查更新失败", e);
+                        try { r.put("ok", false); r.put("error", msg(e)); } catch (Exception ignore) { }
+                    }
+                    deliver(id, r.toString());
+                }
+            }, "tricy-update").start();
+        }
+
+        /** 下载并安装更新 APK */
+        @JavascriptInterface public void downloadUpdate(final String url, final String name, final String id) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    JSONObject r = new JSONObject();
+                    try {
+                        String path = Updater.download(MainActivity.this, url,
+                                (name == null || name.isEmpty()) ? "Qingpao-Health-update.apk" : name);
+                        if (path != null) {
+                            r.put("ok", true);
+                            r.put("path", path);
+                            Logger.i("Update", "下载完成: " + path);
+                            Updater.install(MainActivity.this, new java.io.File(path));
+                        } else {
+                            r.put("ok", false);
+                            r.put("error", "下载失败");
+                        }
+                    } catch (Exception e) {
+                        Logger.e("Update", "下载失败", e);
+                        try { r.put("ok", false); r.put("error", msg(e)); } catch (Exception ignore) { }
+                    }
+                    deliver(id, r.toString());
+                }
+            }, "tricy-update-dl").start();
+        }
+
+        /**
+         * 纯后台登录：不打开任何界面，用隐藏 WebView 走完 CAS 流程。
+         * 成功则直接写入 token 并通知前端；失败则回调需要人工介入。
+         */
+        @JavascriptInterface public void backgroundLogin(final String id) {
+            Logger.i("Login", "后台登录开始");
+            renewTokenAsync(new RenewCallback() {
+                @Override public void done(String t) {
+                    JSONObject r = new JSONObject();
+                    try {
+                        if (t != null && t.length() > 20) {
+                            putPref("token", t);
+                            SessionStore.saveToken(MainActivity.this, t, 0);
+                            SessionStore.saveCookies(MainActivity.this);
+                            r.put("ok", true);
+                            Logger.i("Login", "后台登录成功");
+                        } else {
+                            r.put("ok", false);
+                            r.put("needManual", true);
+                            r.put("error", "需要人工验证（验证码或密码）");
+                            Logger.w("Login", "后台登录失败，需要人工");
+                        }
+                    } catch (Exception ignore) { }
+                    deliver(id, r.toString());
+                }
+            });
+        }
+
         @JavascriptInterface public void login() {
             runOnUiThread(new Runnable() {
                 public void run() {
@@ -898,6 +1186,16 @@ public class MainActivity extends Activity {
 
         /** 手动触发静默续期（用 Cookie 换新令牌） */
         @JavascriptInterface public void sessionRenew(final String id) {
+            // ⚠️ JS Bridge 跑在后台线程，创建 WebView / 挂 View 必须在主线程，
+            // 否则抛 "Calling methods on another thread than the UI thread"。
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    doRenew(id);
+                }
+            });
+        }
+
+        private void doRenew(final String id) {
             renewTokenAsync(new RenewCallback() {
                 @Override public void done(String t) {
                     JSONObject r = new JSONObject();
