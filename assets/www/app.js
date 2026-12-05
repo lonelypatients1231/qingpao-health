@@ -4467,10 +4467,30 @@ window.fmtMinShort = fmtMinShort;
 window.parseSamples = parseSamples;
 window.normAct = normAct;
 window.P = {
+  /**
+   * 登录入口：先尝试纯后台静默登录（不打扰用户），
+   * 失败（需要验证码/密码）才打开可见的登录页。
+   */
   login: function(){
-    if(!has()){ alert('不在 App 里运行'); return; }
-    try{ window.TricyBridge.login(); }
-    catch(e){ alert('打开登录页失败'); }
+    if(!has()){ try{ window.TricyBridge.login(); }catch(e){} return; }
+    toast2('正在后台登录…');
+    var id = 'b' + (++asyncSeq);
+    var p = new Promise(function(resolve){
+      asyncWaiters[id] = { resolve: resolve, reject: function(){ resolve(null); } };
+      try{ window.TricyBridge.backgroundLogin(id); }
+      catch(e){ delete asyncWaiters[id]; resolve(null); }
+      setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 90000);
+    });
+    p.then(function(r){
+      if(r && r.ok){
+        toast2('已自动登录');
+        reloadAll(true);
+        setTimeout(renderMe, 800);
+      } else {
+        // 后台搞不定 → 打开可见登录页
+        try{ window.TricyBridge.login(); }catch(e){}
+      }
+    });
   },
   logout: function(){
     try{ if(has() && window.TricyBridge.sessionClear) window.TricyBridge.sessionClear(); }catch(e){}

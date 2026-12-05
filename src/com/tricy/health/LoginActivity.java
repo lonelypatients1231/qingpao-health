@@ -44,6 +44,8 @@ public class LoginActivity extends Activity {
     private boolean done = false;
     private int attempts = 0;
     private boolean autoTried = false;
+    /** 填表尝试次数（每次页面加载递增，避免无限循环） */
+    private int fillAttempts = 0;
     private boolean loginPageReached = false;
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -147,10 +149,15 @@ public class LoginActivity extends Activity {
                 // ⚠️ 旧逻辑只在 onPageFinished 判断一次，但华为登录页是 JS 渲染的 SPA：
                 //    那一刻 DOM 里可能还没有输入框 → 填表直接放弃 → 用不了已存的密码。
                 //    现在改成轮询等待表单出现（最多约 8 秒），出现就填。
-                if (!autoTried && CredentialStore.hasUsable(LoginActivity.this)) {
-                    autoTried = true;
+                // ⚠️ 关键：不能在「第一次 onPageFinished」就锁死 autoTried。
+                // 流程往往是：TrainingCamp 首页 → 点登录 → CAS 认证页（才有表单）。
+                // 旧逻辑在首页那次就把 autoTried 置 true，导致后面真正的登录页不填表，
+                // 用户看到的就是「明明存了密码还要手输」。
+                // 现在：每次页面加载都尝试一次（有节流保护），直到填表成功或超时。
+                if (CredentialStore.hasUsable(LoginActivity.this) && fillAttempts < 8) {
+                    fillAttempts++;
                     status.setText("正在用已保存的账号自动登录…");
-                    waitFormThenFill(0);
+                    advanceLogin(0);
                     return;
                 }
                 if (autoLoginMode) {
@@ -252,7 +259,7 @@ public class LoginActivity extends Activity {
     private void captureFormValues() {
         String js =
             "(function(){try{" +
-            "  var boxes=[].slice.call(document.querySelectorAll('input'));" +
+            "  var boxes=[].slice.call(document.querySelectorAll('input'));\n                        try{ for(var fi=0;fi<document.querySelectorAll('iframe').length;fi++){\n                          var fr=document.querySelectorAll('iframe')[fi];\n                          try{ var d=fr.contentDocument;\n                            if(d) boxes=boxes.concat([].slice.call(d.querySelectorAll('input')));\n                          }catch(e){}\n                        }}catch(e){}" +
             "  var pw=boxes.filter(function(b){return (b.type||'').toLowerCase()==='password';})[0]||null;" +
             "  var ac=boxes.filter(function(b){return b!==pw&&((b.type||'')==='text'||(b.type||'')==='tel'||(b.type||'')==='email'||(b.type||'')==='number');})[0]||null;" +
             "  return JSON.stringify({a: ac?ac.value:'', p: pw?pw.value:''});" +
@@ -357,7 +364,7 @@ public class LoginActivity extends Activity {
     private void captureFormValuesThen(final Runnable after) {
         String js =
             "(function(){try{" +
-            "  var boxes=[].slice.call(document.querySelectorAll('input'));" +
+            "  var boxes=[].slice.call(document.querySelectorAll('input'));\n                        try{ for(var fi=0;fi<document.querySelectorAll('iframe').length;fi++){\n                          var fr=document.querySelectorAll('iframe')[fi];\n                          try{ var d=fr.contentDocument;\n                            if(d) boxes=boxes.concat([].slice.call(d.querySelectorAll('input')));\n                          }catch(e){}\n                        }}catch(e){}" +
             "  var pw=boxes.filter(function(b){return (b.type||'').toLowerCase()==='password';})[0]||null;" +
             "  var ac=boxes.filter(function(b){return b!==pw&&((b.type||'')==='text'||(b.type||'')==='tel'||(b.type||'')==='email'||(b.type||'')==='number');})[0]||null;" +
             "  return JSON.stringify({a: ac?ac.value:'', p: pw?pw.value:''});" +
@@ -406,6 +413,64 @@ public class LoginActivity extends Activity {
      * 注意：只在「账号/密码输入框都存在」时执行，验证码页不会有这些框，因此天然跳过。
      */
     /**
+     * 推进登录流程（可重复调用）：
+     *  · 页面有账号密码框 → 填入并提交
+     *  · 没有表单但有「登录」按钮 → 点它（进入 CAS 认证页）
+     *  · 验证码页 → 停下来让用户处理
+     */
+    private void advanceLogin(final int attempt) {
+        if (done || isFinishing()) return;
+        String js =
+            "(function(){try{"
+          + "var d=document,inps=[].slice.call(d.querySelectorAll('input'));"
+          + "try{var ifs=d.querySelectorAll('iframe');"
+          + "for(var fi=0;fi<ifs.length;fi++){try{var cd=ifs[fi].contentDocument;"
+          + "if(cd)inps=inps.concat([].slice.call(cd.querySelectorAll('input')));}catch(e){}}}catch(e){}"
+          + "var pw=null,ac=null,i;"
+          + "for(i=0;i<inps.length;i++){var b=inps[i],t=(b.type||'').toLowerCase();"
+          + "if(!pw&&t==='password'){pw=b;continue;}"
+          + "if(!ac&&(t==='text'||t==='tel'||t==='email'||t==='number')&&!b.readOnly){ac=b;}}"
+          + "if(ac&&pw)return 'form';"
+          + "var bt2=d.body?d.body.innerText:'';"
+          + "if(/验证码/.test(bt2)&&bt2.indexOf('密码')<0)return 'verify';"
+          + "var texts=['登录','登 录','立即登录','Log in','Sign in'],cands=[],els=d.querySelectorAll('button,a,div,span');"
+          + "for(i=0;i<els.length;i++){var e=els[i];"
+          + "if(!e||e.offsetParent===null)continue;"
+          + "var v=(e.innerText||e.textContent||e.value||'').trim();if(!v)continue;"
+          + "for(var j=0;j<texts.length;j++){if(v===texts[j]){cands.push(e);break;}}}"
+          + "if(cands.length){cands.sort(function(a,b){return (b.offsetWidth*b.offsetHeight)-(a.offsetWidth*a.offsetHeight);});"
+          + "cands[0].click();return 'clicked';}"
+          + "return 'wait';"
+          + "}catch(e){return 'err:'+e.message;}})()";
+        try {
+            web.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String raw) {
+                    String r = unquote(raw);
+                    Logger.i("Login", "推进登录 attempt=" + attempt + " → " + r);
+                    if ("form".equals(r)) { autoFillAndSubmit(); return; }
+                    if ("verify".equals(r)) {
+                        status.setText("需要短信验证码，请输入（只需一次）");
+                        return;
+                    }
+                    if (attempt >= 12) {
+                        status.setText("请在页面内完成华为账号登录");
+                        return;
+                    }
+                    handler.postDelayed(new Runnable() {
+                        @Override public void run() { advanceLogin(attempt + 1); }
+                    }, 900);
+                }
+            });
+        } catch (Exception e) {
+            if (attempt < 12) {
+                handler.postDelayed(new Runnable() {
+                    @Override public void run() { advanceLogin(attempt + 1); }
+                }, 900);
+            }
+        }
+    }
+
+    /**
      * 等登录表单渲染出来再自动填。
      * 华为是 SPA，表单可能晚几百毫秒到几秒才出现。
      */
@@ -453,37 +518,36 @@ public class LoginActivity extends Activity {
             status.setText("请在页面内完成华为账号登录");
             return;
         }
-        String acc = cred[0].replace("\\", "\\\\").replace("'", "\\'");
-        String pwd = (cred[1] == null ? "" : cred[1]).replace("\\", "\\\\").replace("'", "\\'");
-
+        String acc = escJs(cred[0]);
+        String pwd = escJs(cred[1] == null ? "" : cred[1]);
         String js =
-            "(function(){" +
-            "  try{" +
-            "    var acc='" + acc + "', pwd='" + pwd + "';" +
-            "    var boxes=[].slice.call(document.querySelectorAll('input'));" +
-            "    var pw=boxes.filter(function(b){return (b.type||'').toLowerCase()==='password';})[0]||null;" +
-            "    var ac=boxes.filter(function(b){return b!==pw&&((b.type||'')==='text'||(b.type||'')==='tel'||(b.type||'')==='email'||(b.type||'')==='number');})[0]||null;" +
-            "    if(!ac||!pw) return 'noform';" +
-            "    function set(el,val){" +
-            "      el.focus(); el.value=val;" +
-            "      el.dispatchEvent(new Event('input',{bubbles:true}));" +
-            "      el.dispatchEvent(new Event('change',{bubbles:true}));" +
-            "      el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));" +
-            "    }" +
-            "    set(ac,acc); set(pw,pwd);" +
-            "    var btns=[].slice.call(document.querySelectorAll('button,a,div,span'))" +
-            "      .filter(function(e){return e.children.length===0&&e.offsetParent!==null&&" +
-            "        /^(登录|登 录|立即登录|Log ?in|Sign ?in)$/.test((e.innerText||'').trim());});" +
-            "    if(!btns.length) return 'filled_no_button';" +
-            "    btns[0].click();" +
-            "    return 'ok';" +
-            "  }catch(e){ return 'err:'+e.message; }" +
-            "})()";
-
+            "(function(){try{"
+          + "var d=document,boxes=[].slice.call(d.querySelectorAll('input'));"
+          + "try{var ifs=d.querySelectorAll('iframe');"
+          + "for(var fi=0;fi<ifs.length;fi++){try{var cd=ifs[fi].contentDocument;"
+          + "if(cd)boxes=boxes.concat([].slice.call(cd.querySelectorAll('input')));}catch(e){}}}catch(e){}"
+          + "var pw=null,ac=null,i;"
+          + "for(i=0;i<boxes.length;i++){var b=boxes[i],t=(b.type||'').toLowerCase();"
+          + "if(!pw&&t==='password'){pw=b;continue;}"
+          + "if(!ac&&(t==='text'||t==='tel'||t==='email'||t==='number')&&!b.readOnly){ac=b;}}"
+          + "if(!ac||!pw)return 'noform';"
+          + "function set(el,val){el.focus();el.value=val;"
+          + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+          + "el.dispatchEvent(new Event('change',{bubbles:true}));"
+          + "el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));}"
+          + "set(ac,'" + acc + "');set(pw,'" + pwd + "');"
+          + "var cands=[],els=d.querySelectorAll('button,a,div,span'),texts=['登录','登 录','立即登录','Log in','Sign in'];"
+          + "for(i=0;i<els.length;i++){var e=els[i];if(!e)continue;"
+          + "var v=(e.innerText||e.textContent||e.value||'').trim();if(!v)continue;"
+          + "for(var j=0;j<texts.length;j++){if(v===texts[j]){cands.push(e);break;}}}"
+          + "if(!cands.length)return 'filled_no_button';"
+          + "cands[0].click();return 'ok';"
+          + "}catch(e){return 'err:'+e.message;}})()";
         try {
             web.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
                 @Override public void onReceiveValue(String raw) {
                     String r = unquote(raw);
+                    Logger.i("Login", "自动填表 → " + r);
                     if ("ok".equals(r)) {
                         status.setText("已自动填入并提交，如出现验证码请手动完成");
                     } else if ("filled_no_button".equals(r)) {
@@ -498,14 +562,20 @@ public class LoginActivity extends Activity {
         }
     }
 
-    /**
-     * 登录成功后从表单里读回账号密码，问用户是否记住。
-     * 用 AlertDialog 明确告知存储方式与风险，由用户决定。
-     */
+    /** JS 字符串转义 */
+    private static String escJs(String v) {
+        if (v == null) return "";
+        return v.replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+                .replace("</", "<\\/");
+    }
+
     private void readLoginForm(Runnable after) {
         String js =
             "(function(){try{" +
-            "  var boxes=[].slice.call(document.querySelectorAll('input'));" +
+            "  var boxes=[].slice.call(document.querySelectorAll('input'));\n                        try{ for(var fi=0;fi<document.querySelectorAll('iframe').length;fi++){\n                          var fr=document.querySelectorAll('iframe')[fi];\n                          try{ var d=fr.contentDocument;\n                            if(d) boxes=boxes.concat([].slice.call(d.querySelectorAll('input')));\n                          }catch(e){}\n                        }}catch(e){}" +
             "  var pw=boxes.filter(function(b){return (b.type||'').toLowerCase()==='password';})[0]||null;" +
             "  var ac=boxes.filter(function(b){return b!==pw&&((b.type||'')==='text'||(b.type||'')==='tel'||(b.type||'')==='email'||(b.type||'')==='number');})[0]||null;" +
             "  return JSON.stringify({a: ac?ac.value:'', p: pw?pw.value:''});" +
