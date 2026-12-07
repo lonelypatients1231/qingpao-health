@@ -644,6 +644,27 @@ function runTests(){
       ok(/HttpOnly/.test(src) || /HttpOnly/.test(m8), '说明 HttpOnly 读不到');
       ok(/真正权威的判断是原生侧/.test(src), '指明正确判断来源');
 
+      console.log('--- 5i) 更新三 bug 修复 ---');
+      const man = fs.readFileSync(path.join(__dirname,'AndroidManifest.xml'),'utf8');
+      const upd = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/Updater.java'),'utf8');
+      const prov = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/ApkProvider.java'),'utf8');
+      // Bug① 版本号不能写死
+      ok(!/轻跑 v1\.0 ·/.test(src), '版本号不再写死 v1.0');
+      ok(/轻跑 v' \+ esc\(curVersion\(\)\)/.test(src), '版本号取原生真实版本');
+      // Bug② 更新说明转纯文本
+      ok(/function plainNotes/.test(src), '有 Markdown 转纯文本');
+      ok(/plainNotes\(r\.notes\)/.test(src), '更新说明经 plainNotes 处理');
+      ok(/replace\(\/\^\{1,6\}/.test(src) || /#{1,6}/.test(src), '去掉标题符号');
+      ok(/\*\*/.test(src), '去掉粗体标记');
+      // Bug③ 安装用 content://
+      ok(/ApkProvider/.test(prov), '自定义 ContentProvider');
+      ok(/apkprovider/.test(man), 'manifest 注册 provider');
+      ok(/ApkProvider\.uriFor/.test(upd), '安装用 content:// URI');
+      ok(!/Uri\.fromFile/.test(upd), '不再用 file://（Android 7+ 会失败）');
+      ok(/grantUriPermission/.test(upd), '显式授权 URI');
+      ok(/MODE_READ_ONLY/.test(prov), '只读打开');
+      ok(/contains\("\.\."\)/.test(prov), '防目录穿越');
+
       console.log('--- 5h) 后台登录失败不弹页面 + 提交策略 ---');
       const m12 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
       const lg9 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/LoginActivity.java'),'utf8');
@@ -675,7 +696,7 @@ function runTests(){
       ok(/1\.10\.0/.test(upSrc) || /语义化比较/.test(upSrc), '注释说明不能字符串比');
       ok(/canRequestPackageInstalls|canInstall/.test(upSrc), '检查安装权限');
       ok(/MANAGE_UNKNOWN_APP_SOURCES/.test(upSrc), '引导开启未知来源');
-      ok(/sdcard\/Download/.test(upSrc), '下载到 Download 目录');
+      ok(/getExternalFilesDir/.test(upSrc), '下载到 app 私有外部目录（Provider 可读）');
 
       // 前端
       ok(/checkUpdate: function/.test(src), '前端检查更新方法');

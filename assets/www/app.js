@@ -28,6 +28,36 @@ function call(name, args){
 }
 // 异步取数：后台线程，不阻塞界面
 /** 写一条调试日志（到原生日志系统，可在「我的 → 调试日志」看） */
+/** 把 GitHub Release 的 Markdown 说明转成适合对话框的纯文本 */
+function plainNotes(md){
+  try{
+    var t = String(md || '');
+    // 去掉代码块标记
+    t = t.replace(/```[\s\S]*?```/g, '');
+    // 去掉标题符号、粗体、斜体、行内代码
+    t = t.replace(/^#{1,6}\s*/gm, '');
+    t = t.replace(/\*\*([^*]+)\*\*/g, '$1');
+    t = t.replace(/__([^_]+)__/g, '$1');
+    t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1$2');
+    t = t.replace(/`([^`]+)`/g, '$1');
+    // 列表符号
+    t = t.replace(/^\s*[-*+]\s+/gm, '· ');
+    t = t.replace(/^\s*\d+\.\s+/gm, '');
+    // 链接 [文字](url) → 文字
+    t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+    // 引用、分割线
+    t = t.replace(/^>\s?/gm, '');
+    t = t.replace(/^---+\s*$/gm, '');
+    // 空行压缩
+    t = t.replace(/\n{2,}/g, '\n').trim();
+    // 只取前 6 行 / 220 字
+    var lines = t.split('\n').filter(function(x){ return x.trim(); }).slice(0, 6);
+    t = lines.join('\n');
+    if(t.length > 220) t = t.slice(0, 220) + '…';
+    return t;
+  }catch(e){ return ''; }
+}
+
 function curVersion(){
   try{
     if(has() && window.TricyBridge.appVersion) return window.TricyBridge.appVersion() || '—';
@@ -3134,7 +3164,9 @@ function renderMe(){
   h.push('<div class="rowend"><button class="btn ghost" onclick="P.saveTz()">保存时区</button></div>');
   h.push('</div>');
 
-  h.push('<div class="notice" style="margin-top:14px"><b>关于</b><br>轻跑 v1.0 · 数据来自华为运动健康云（你的账号、你的数据），本地读取与打分，不经过第三方服务器。评分算法参考 OpenVitals / WHOOP / Garmin Body Battery 的公开口径。</div>');
+  h.push('<div class="notice" style="margin-top:14px"><b>关于</b><br>轻跑 v' + esc(curVersion()) +
+    ' · 数据来自华为运动健康云（你的账号、你的数据），本地读取与打分，不经过第三方服务器。' +
+    '评分算法参考 OpenVitals / WHOOP / Garmin Body Battery 的公开口径。</div>');
   h.push('</div>');
   host.innerHTML = h.join('');
 }
@@ -4446,6 +4478,8 @@ window.closeReadiness = closeReadiness;
 window.readinessBreakdown = readinessBreakdown;
 window.readinessAdvice = readinessAdvice;
 window.setVH = setVH;
+window.plainNotes = plainNotes;
+window.curVersion = curVersion;
 
 /**
  * 启动时静默检查更新：每天最多一次，不打扰用户，
@@ -4752,7 +4786,9 @@ window.P = {
         return;
       }
       // 有新版本 → 弹确认
-      var notes = String(r.notes || '').split('\n').filter(function(x){ return x.trim(); }).slice(0, 8).join('\n');
+      // 更新说明是 GitHub Release 的 Markdown 原文，直接塞进对话框会显示
+      // 「## 标题」「**粗体**」这类符号，必须先转成纯文本并压缩长度。
+      var notes = plainNotes(r.notes);
       openConfirm('发现新版本 ' + r.latest,
         '当前版本 ' + r.current + ' → 最新 ' + r.latest + '\n\n' +
         (notes ? notes + '\n\n' : '') +
@@ -4782,9 +4818,11 @@ window.P = {
         toast2('下载完成，正在安装…');
         setTimeout(function(){
           openConfirm('安装更新',
-            '安装包已保存到：\n' + r.path + '\n\n' +
-            '若没有自动弹出安装界面，请到手机「Download」目录手动点击该文件。\n' +
-            '（首次需要在系统设置里允许「安装未知来源应用」）',
+            '安装包已下载：' + (r.path || '') + '\n\n' +
+            '已尝试自动打开安装界面。\n' +
+            '若没弹出，请检查：\n' +
+            '· 系统是否允许本应用「安装未知来源应用」\n' +
+            '· 是否在后台限制里禁用了安装界面',
             '知道了', function(){});
         }, 1200);
       } else {

@@ -80,11 +80,10 @@ public final class Updater {
     static String download(Context c, String urlStr, String fileName) {
         HttpURLConnection conn = null;
         try {
-            File dir = new File("/sdcard/Download");
-            if (!dir.exists() || !dir.canWrite()) {
-                dir = c.getExternalFilesDir(null);
-                if (dir == null) dir = c.getCacheDir();
-            }
+            // 存到 app 私有外部目录：无需存储权限，ApkProvider 可读，
+            // 安装器也能通过 content:// 拿到（Android 7+ 不能用 file://）
+            File dir = c.getExternalFilesDir(null);
+            if (dir == null) dir = c.getCacheDir();
             if (!dir.exists()) dir.mkdirs();
             File out = new File(dir, fileName);
             if (out.exists()) out.delete();
@@ -145,12 +144,16 @@ public final class Updater {
                 } catch (Exception ignore) { }
             }
 
+            // Android 7+ 必须用 content:// （file:// 会抛 FileUriExposedException，
+            // 表现就是「下载完成但没有弹出安装界面」）
+            Uri uri = ApkProvider.uriFor(apk.getName());
             Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive");
+            i.setDataAndType(uri, "application/vnd.android.package-archive");
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            c.grantUriPermission(c.getPackageName(), uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             c.startActivity(i);
-            Logger.i("Update", "已拉起安装器: " + apk.getAbsolutePath());
+            Logger.i("Update", "已拉起安装器: " + uri);
         } catch (Exception e) {
             Logger.e("Update", "安装失败（可能需要手动去 Download 点击）", e);
         }
