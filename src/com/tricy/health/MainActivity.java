@@ -123,6 +123,16 @@ public class MainActivity extends Activity {
         Logger.i("App", "启动 v" + Logger.BuildInfo.version(this));
         bridge = new Bridge();
 
+        // 清理上次更新残留的安装包（装完不需要留，也避免占空间）。
+        // 延后 2 秒执行，不拖慢启动。
+        new android.os.Handler(getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() {
+                new Thread(new Runnable() {
+                    @Override public void run() { Updater.cleanupOldApks(MainActivity.this); }
+                }, "tricy-clean").start();
+            }
+        }, 2000);
+
         // 启动后自动续期：华为 token 约 1 小时过期，
         // 之前只在取数失败时才续，用户会先看到「数据过期，请登录」。
         // 现在启动就静默换新，正常情况下用户无感。
@@ -186,6 +196,23 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] grants) {
         super.onRequestPermissionsResult(code, perms, grants);
+        if (code == REQ_STORAGE) {
+            boolean granted = false;
+            if (grants != null) {
+                for (int g : grants) if (g == android.content.pm.PackageManager.PERMISSION_GRANTED) granted = true;
+            }
+            Logger.i("Update", "存储权限 " + (granted ? "已授予" : "被拒绝"));
+            if (pendingUpdate != null) {
+                final String[] p = pendingUpdate;
+                pendingUpdate = null;
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        doDownloadUpdate(p[0], p[1], p[2]);
+                    }
+                }, "tricy-update-dl").start();
+            }
+            return;
+        }
         if (code != Bridge.REQ_LOC) return;
         boolean ok = false;
         if (grants != null) {
@@ -204,6 +231,10 @@ public class MainActivity extends Activity {
 
     @SuppressWarnings("unused")
     private Bridge bridge;
+
+    /** 等待存储权限后继续的下载任务：{url, name, id} */
+    private String[] pendingUpdate = null;
+    private static final int REQ_STORAGE = 2001;
 
     // 续期单例锁：避免同时开多个探测 WebView（日志里出现过 3 个并发，
     // 互相干扰、部分超时，还会让华为风控察觉异常）
@@ -312,6 +343,31 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    /** 实际下载 + 安装（在后台线程执行） */
+    private void doDownloadUpdate(String url, String name, String id) {
+        JSONObject r = new JSONObject();
+        try {
+            String path = Updater.download(this, url,
+                    (name == null || name.isEmpty()) ? "Qingpao-Health-update.apk" : name);
+            if (path != null) {
+                r.put("ok", true);
+                r.put("path", path);
+                Logger.i("Update", "下载完成: " + path);
+                final String p2 = path;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { Updater.install(MainActivity.this, new java.io.File(p2)); }
+                });
+            } else {
+                r.put("ok", false);
+                r.put("error", "下载失败");
+            }
+        } catch (Exception e) {
+            Logger.e("Update", "下载失败", e);
+            try { r.put("ok", false); r.put("error", msg(e)); } catch (Exception ignore) { }
+        }
+        deliver(id, r.toString());
     }
 
     /** 是否华为相关域名（这些必须在 App 内置 WebView 里打开） */
@@ -810,29 +866,22 @@ public class MainActivity extends Activity {
             }, "tricy-update").start();
         }
 
-        /** 下载并安装更新 APK */
+        /** 下载并安装更新 APK（先确保有写 Download 的权限） */
         @JavascriptInterface public void downloadUpdate(final String url, final String name, final String id) {
+            // 安装包存 app 私有外部目录，不需要存储权限，直接下载。
+            startDownloadThread(url, name, id);
+        }
+
+        private boolean hasStoragePerm() {
+            try {
+                return checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            } catch (Exception e) { return false; }
+        }
+
+        private void startDownloadThread(final String url, final String name, final String id) {
             new Thread(new Runnable() {
-                @Override public void run() {
-                    JSONObject r = new JSONObject();
-                    try {
-                        String path = Updater.download(MainActivity.this, url,
-                                (name == null || name.isEmpty()) ? "Qingpao-Health-update.apk" : name);
-                        if (path != null) {
-                            r.put("ok", true);
-                            r.put("path", path);
-                            Logger.i("Update", "下载完成: " + path);
-                            Updater.install(MainActivity.this, new java.io.File(path));
-                        } else {
-                            r.put("ok", false);
-                            r.put("error", "下载失败");
-                        }
-                    } catch (Exception e) {
-                        Logger.e("Update", "下载失败", e);
-                        try { r.put("ok", false); r.put("error", msg(e)); } catch (Exception ignore) { }
-                    }
-                    deliver(id, r.toString());
-                }
+                @Override public void run() { doDownloadUpdate(url, name, id); }
             }, "tricy-update-dl").start();
         }
 

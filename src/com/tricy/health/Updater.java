@@ -80,8 +80,8 @@ public final class Updater {
     static String download(Context c, String urlStr, String fileName) {
         HttpURLConnection conn = null;
         try {
-            // 存到 app 私有外部目录：无需存储权限，ApkProvider 可读，
-            // 安装器也能通过 content:// 拿到（Android 7+ 不能用 file://）
+            // 存 app 私有外部目录：无需存储权限，安装时由 ApkProvider 以 content:// 提供。
+            // 装完会被 cleanupOldApks 自动删掉，不占空间也不留垃圾。
             File dir = c.getExternalFilesDir(null);
             if (dir == null) dir = c.getCacheDir();
             if (!dir.exists()) dir.mkdirs();
@@ -117,6 +117,40 @@ public final class Updater {
         } finally {
             if (conn != null) try { conn.disconnect(); } catch (Exception ignore) { }
         }
+    }
+
+    /**
+     * 清理残留的更新包。
+     *
+     * 调用时机：每次 App 启动完成登录检查之后。
+     * 原因：APK 已安装成功就不需要留着；下载中断的残包也该清掉。
+     * 只删本应用私有目录里的 .apk，不碰用户其他文件。
+     */
+    static int cleanupOldApks(Context c) {
+        int n = 0;
+        try {
+            File[] dirs = {c.getExternalFilesDir(null), c.getCacheDir()};
+            for (File dir : dirs) {
+                if (dir == null || !dir.isDirectory()) continue;
+                File[] fs = dir.listFiles();
+                if (fs == null) continue;
+                for (File f : fs) {
+                    if (f == null || !f.isFile()) continue;
+                    String nm = f.getName().toLowerCase();
+                    if (!nm.endsWith(".apk")) continue;
+                    // 只删自己下载的更新包，避免误删其他用途的 apk
+                    if (!nm.startsWith("qingpao-health")) continue;
+                    if (f.delete()) {
+                        n++;
+                        Logger.i("Update", "已清理旧安装包: " + f.getName());
+                    }
+                }
+            }
+            if (n == 0) Logger.i("Update", "无需清理旧安装包");
+        } catch (Exception e) {
+            Logger.w("Update", "清理旧安装包失败: " + e.getMessage());
+        }
+        return n;
     }
 
     /**
