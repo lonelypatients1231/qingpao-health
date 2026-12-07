@@ -37,10 +37,20 @@ public class ApkProvider extends ContentProvider {
             String name = uri.getLastPathSegment();
             if (name == null || name.isEmpty()) return null;
             if (name.contains("/") || name.contains("..")) return null;   // 防目录穿越
-            File dir = getContext().getExternalFilesDir(null);
-            if (dir == null) dir = getContext().getCacheDir();
-            File f = new File(dir, name);
-            return f.exists() ? f : null;
+
+            // 依次在几个可能的位置找：公共下载 → app 私有外部 → 缓存
+            File[] dirs = {
+                new File("/sdcard/Download"),
+                getContext().getExternalFilesDir(null),
+                getContext().getCacheDir(),
+                getContext().getFilesDir(),
+            };
+            for (File dir : dirs) {
+                if (dir == null) continue;
+                File f = new File(dir, name);
+                if (f.exists() && f.isFile()) return f;
+            }
+            return null;
         } catch (Exception e) {
             return null;
         }

@@ -644,6 +644,19 @@ function runTests(){
       ok(/HttpOnly/.test(src) || /HttpOnly/.test(m8), '说明 HttpOnly 读不到');
       ok(/真正权威的判断是原生侧/.test(src), '指明正确判断来源');
 
+      const man2 = fs.readFileSync(path.join(__dirname,'AndroidManifest.xml'),'utf8');
+      const mainFor5j = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
+      const upd2 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/Updater.java'),'utf8');
+      console.log('--- 5j) 安装包放私有目录 + 自动清理 ---');
+      ok(/getExternalFilesDir/.test(upd2), '下载到 app 私有外部目录');
+      ok(!/WRITE_EXTERNAL_STORAGE/.test(man2), '不需要存储权限');
+      ok(!/requestLegacyExternalStorage/.test(man2), '不需要旧存储模型');
+      ok(/cleanupOldApks/.test(upd2), '有清理方法');
+      ok(/qingpao-health/.test(upd2), '只删自己的安装包（防误删）');
+      ok(/getExternalFilesDir\(null\), c\.getCacheDir/.test(upd2), '清理这两个目录');
+      ok(/postDelayed/.test(mainFor5j) && /cleanupOldApks/.test(mainFor5j), '启动后延迟清理');
+      ok(/安装包会在下次启动时自动清理/.test(src), '界面说明会清理');
+
       console.log('--- 5i) 更新三 bug 修复 ---');
       const man = fs.readFileSync(path.join(__dirname,'AndroidManifest.xml'),'utf8');
       const upd = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/Updater.java'),'utf8');
@@ -696,7 +709,7 @@ function runTests(){
       ok(/1\.10\.0/.test(upSrc) || /语义化比较/.test(upSrc), '注释说明不能字符串比');
       ok(/canRequestPackageInstalls|canInstall/.test(upSrc), '检查安装权限');
       ok(/MANAGE_UNKNOWN_APP_SOURCES/.test(upSrc), '引导开启未知来源');
-      ok(/getExternalFilesDir/.test(upSrc), '下载到 app 私有外部目录（Provider 可读）');
+      ok(/getExternalFilesDir/.test(upSrc), '下载到 app 私有目录（无需权限）');
 
       // 前端
       ok(/checkUpdate: function/.test(src), '前端检查更新方法');
