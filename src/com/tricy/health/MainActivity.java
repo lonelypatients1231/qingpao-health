@@ -144,8 +144,13 @@ public class MainActivity extends Activity {
                         SessionStore.saveToken(MainActivity.this, t, 0);
                         SessionStore.saveCookies(MainActivity.this);
                         Logger.i("App", "启动续期成功");
+                        // 通知前端：token 已换好，可以重新取数了。
+                        // 之前没有这一步，前端仍以为未登录，页面上一直显示
+                        // 「登录已失效」，直到用户手动操作才刷新。
+                        runJs("window.__onRenewed && window.__onRenewed()");
                     } else {
                         Logger.w("App", "启动续期失败，需重新登录");
+                        runJs("window.__onRenewFailed && window.__onRenewFailed()");
                     }
                 }
             });
@@ -891,26 +896,54 @@ public class MainActivity extends Activity {
          */
         @JavascriptInterface public void backgroundLogin(final String id) {
             Logger.i("Login", "后台登录开始");
-            renewTokenAsync(new RenewCallback() {
-                @Override public void done(String t) {
-                    JSONObject r = new JSONObject();
-                    try {
-                        if (t != null && t.length() > 20) {
-                            putPref("token", t);
-                            SessionStore.saveToken(MainActivity.this, t, 0);
-                            SessionStore.saveCookies(MainActivity.this);
-                            r.put("ok", true);
-                            Logger.i("Login", "后台登录成功");
-                        } else {
-                            r.put("ok", false);
-                            r.put("needManual", true);
-                            r.put("error", "需要人工验证（验证码或密码）");
-                            Logger.w("Login", "后台登录失败，需要人工");
+            // ⚠️ 先验证现有 token 是否真的失效。
+            // 之前每次点登录都直接跑浏览器流程（约 10-20 秒，还容易被风控），
+            // 明明 token 还有效却白跑一遍，日志里因此出现连续两次成功续期。
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String cur = SessionStore.token(MainActivity.this);
+                    boolean usable = false;
+                    if (cur != null && cur.length() > 20) {
+                        try {
+                            Api.overview(cur, getPref("tz", "+0800"), 1);
+                            usable = true;
+                        } catch (Exception ignore) { }
+                    }
+                    Logger.i("Login", "现有 token 有效性=" + usable);
+                    if (usable) {
+                        JSONObject ok = new JSONObject();
+                        try { ok.put("ok", true); ok.put("reused", true); } catch (Exception ignore) { }
+                        Logger.i("Login", "token 仍有效，直接复用，不跑浏览器");
+                        deliver(id, ok.toString());
+                        return;
+                    }
+                    // 真失效才走浏览器
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            renewTokenAsync(new RenewCallback() {
+                                @Override public void done(String t) {
+                                    JSONObject r = new JSONObject();
+                                    try {
+                                        if (t != null && t.length() > 20) {
+                                            putPref("token", t);
+                                            SessionStore.saveToken(MainActivity.this, t, 0);
+                                            SessionStore.saveCookies(MainActivity.this);
+                                            r.put("ok", true);
+                                            Logger.i("Login", "后台登录成功");
+                                        } else {
+                                            r.put("ok", false);
+                                            r.put("needManual", true);
+                                            r.put("error", "需要人工验证（验证码或密码）");
+                                            Logger.w("Login", "后台登录失败，需要人工");
+                                        }
+                                    } catch (Exception ignore) { }
+                                    deliver(id, r.toString());
+                                }
+                            });
                         }
-                    } catch (Exception ignore) { }
-                    deliver(id, r.toString());
+                    });
                 }
-            });
+            }, "tricy-login-check").start();
         }
 
         @JavascriptInterface public void login() {

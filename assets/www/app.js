@@ -4478,6 +4478,21 @@ window.closeReadiness = closeReadiness;
 window.readinessBreakdown = readinessBreakdown;
 window.readinessAdvice = readinessAdvice;
 window.setVH = setVH;
+
+// 原生续期成功后通知前端刷新（否则页面会一直停在「登录已失效」）
+window.__onRenewed = function(){
+  try{
+    jlog('INFO', 'Renew', '原生续期成功，前端刷新');
+    setChip('ok');
+    reloadAll(true);
+  }catch(e){}
+};
+window.__onRenewFailed = function(){
+  try{
+    jlog('WARN', 'Renew', '原生续期失败');
+    setChip('off');
+  }catch(e){}
+};
 window.plainNotes = plainNotes;
 window.curVersion = curVersion;
 
@@ -4562,7 +4577,7 @@ window.P = {
     });
     p.then(function(r){
       if(r && r.ok){
-        toast2('已自动登录');
+        toast2(r.reused ? '登录态仍有效' : '已自动登录');
         reloadAll(true);
         setTimeout(renderMe, 800);
         return;
