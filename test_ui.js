@@ -647,6 +647,17 @@ function runTests(){
       const man2 = fs.readFileSync(path.join(__dirname,'AndroidManifest.xml'),'utf8');
       const mainFor5j = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
       const upd2 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/Updater.java'),'utf8');
+      console.log('--- 5k) 自动登录成功率提升 ---');
+      const m13 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
+      ok(/现有 token 有效性/.test(m13), '登录前先验证 token');
+      ok(/reused/.test(m13), '有效则复用不跑浏览器');
+      ok(/real\.length|Api\.overview\(cur/.test(m13), '用真实请求验证');
+      ok(/__onRenewed/.test(m13), '续期成功通知前端');
+      ok(/__onRenewFailed/.test(m13), '续期失败通知前端');
+      ok(/window\.__onRenewed = function/.test(src), '前端有续期回调');
+      ok(/原生续期成功，前端刷新/.test(src), '回调会刷新数据');
+      ok(/登录态仍有效/.test(src), '复用时提示不同');
+
       console.log('--- 5j) 安装包放私有目录 + 自动清理 ---');
       ok(/getExternalFilesDir/.test(upd2), '下载到 app 私有外部目录');
       ok(!/WRITE_EXTERNAL_STORAGE/.test(man2), '不需要存储权限');
