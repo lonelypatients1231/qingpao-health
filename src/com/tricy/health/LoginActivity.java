@@ -46,6 +46,9 @@ public class LoginActivity extends Activity {
     private boolean autoTried = false;
     /** 填表尝试次数（每次页面加载递增，避免无限循环） */
     private int fillAttempts = 0;
+    /** 是否已有一条 advanceLogin 链在跑（防止每次 onPageFinished 都启新链，
+     *  日志里曾出现十几条重复的「推进登录 attempt=N」并行执行） */
+    private boolean advancing = false;
     private boolean loginPageReached = false;
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -420,6 +423,11 @@ public class LoginActivity extends Activity {
      */
     private void advanceLogin(final int attempt) {
         if (done || isFinishing()) return;
+        // attempt==0 表示新链起点：已有链在跑就不再启新的
+        if (attempt == 0) {
+            if (advancing) return;
+            advancing = true;
+        }
         String js =
             "(function(){try{"
           + "var d=document,inps=[].slice.call(d.querySelectorAll('input'));"
@@ -447,12 +455,14 @@ public class LoginActivity extends Activity {
                 @Override public void onReceiveValue(String raw) {
                     String r = unquote(raw);
                     Logger.i("Login", "推进登录 attempt=" + attempt + " → " + r);
-                    if ("form".equals(r)) { autoFillAndSubmit(); return; }
+                    if ("form".equals(r)) { advancing = false; autoFillAndSubmit(); return; }
                     if ("verify".equals(r)) {
+                        advancing = false;
                         status.setText("需要短信验证码，请输入（只需一次）");
                         return;
                     }
                     if (attempt >= 12) {
+                        advancing = false;
                         status.setText("请在页面内完成华为账号登录");
                         return;
                     }

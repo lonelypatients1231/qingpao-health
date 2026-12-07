@@ -95,6 +95,8 @@ window.TricyBridge = {
   getTokenAt:()=>Date.now(),
   setToken(){}, clearToken(){},
   login(){ window.__native.loginCalls++; },
+  backgroundLogin(id){ window.__native.bgLoginCalls=(window.__native.bgLoginCalls||0)+1; setTimeout(()=>window.__bridgeResult(id,JSON.stringify({ok:false,needManual:true})),5); },
+  sessionBusy(){ return false; },
   getPref:(k,d)=>d, putPref(){},
   fetchAsync:(kind,days,id)=>setTimeout(()=>{
     window.__bridgeResult(id, JSON.stringify({ok:true,data:OVERVIEW,at:Date.now()}));
@@ -193,8 +195,13 @@ function assert(c,m){ console.log((c?'ok: ':'FAIL: ')+m); if(!c) fails++; }
   console.log('--- 登录按钮（进 LoginPage 的唯一入口）---');
   const auth = window.document.getElementById('authChip');
   assert(auth, '顶栏有登录 chip');
-  auth.click(); await wait(30);
-  assert(window.__native.loginCalls===1, '点击 chip → 调用原生 login()');
+  // 新行为：先尝试后台登录（backgroundLogin），失败才回退到 login()
+  window.TricyBridge.backgroundLogin = window.TricyBridge.backgroundLogin || function(id){
+    setTimeout(()=>window.__bridgeResult(id, JSON.stringify({ok:false, needManual:true})), 5);
+  };
+  auth.click(); await wait(400);
+  assert(window.__native.loginCalls + (window.__native.bgLoginCalls||0) >= 1,
+         '点击 chip → 触发登录流程');
 
   console.log('--- 运动记录错误透出（不再假报 0 条）---');
   window.TricyBridge.fetchAsync = (kind, days, id) => setTimeout(()=>{

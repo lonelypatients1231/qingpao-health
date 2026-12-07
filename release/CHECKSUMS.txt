@@ -1,8 +1,7 @@
-# 轻跑 v6.1.0 发布包校验
-# 生成时间: 2026-12-05 10:19:29
+# 轻跑 v6.2.0 发布包校验
+# 生成时间: 2026-12-07 17:28:26
 # 包名: com.tricy.health
-# versionCode: 63
-# versionName: 6.1.0
-# minSdk: 21 (Android 5.0)
+# versionCode: 64
+# versionName: 6.2.0
 
-b3ccf6e0cedf319348d6b19a39a5e9ea36d3d30cbd34727511ca9310697350c3  Qingpao-Health-v6.1.0.apk
+8d525ece641c597ed1ce889fd33603b6860f2ea2931e0faa17173225ca3e7048  Qingpao-Health-v6.2.0.apk
