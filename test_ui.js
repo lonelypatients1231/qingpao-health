@@ -644,6 +644,25 @@ function runTests(){
       ok(/HttpOnly/.test(src) || /HttpOnly/.test(m8), '说明 HttpOnly 读不到');
       ok(/真正权威的判断是原生侧/.test(src), '指明正确判断来源');
 
+      console.log('--- 5h) 后台登录失败不弹页面 + 提交策略 ---');
+      const m12 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
+      const lg9 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/LoginActivity.java'),'utf8');
+      // 提交策略
+      ok(/requestSubmit/.test(m12), '支持表单 requestSubmit');
+      ok(/dispatchEvent\(new Event\('submit'/.test(m12), '兜底派发 submit 事件');
+      ok(/keyCode:13/.test(m12), '兜底 Enter 键');
+      ok(/getOwnPropertyDescriptor\(proto,'value'\)/.test(m12), '用原生 setter 绕过框架拦截');
+      ok(/filled_no_action/.test(m12), '多路都失败时明确返回');
+      // 不直接弹页面
+      ok(/_loginRetry/.test(src), '后台失败先重试');
+      ok(/正在重试后台登录/.test(src), '有重试提示');
+      ok(/自动登录未成功，请手动完成/.test(src), '二次失败才提示手动');
+      ok(/sessionBusy/.test(m12), '桥接暴露忙碌状态');
+      ok(/正在自动登录中，请稍候/.test(src), '忙碌时等待而非重复发起');
+      // 前台互斥
+      ok(/private boolean advancing/.test(lg9), 'advanceLogin 有互斥标志');
+      ok(/if \(advancing\) return/.test(lg9), '已有链在跑不启新链');
+
       console.log('--- 5g) 更新检测 ---');
       const m11 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
       const upSrc = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/Updater.java'),'utf8');
@@ -681,7 +700,7 @@ function runTests(){
       ok(/backgroundLogin\(id\)/.test(src), '前端调用后台登录');
       ok(/正在后台登录/.test(src), '有后台登录提示');
       ok((src.match(/login: function/g)||[]).length === 1, 'login 只有一个定义（无覆盖）');
-      ok(/后台搞不定 → 打开可见登录页/.test(src), '失败才开界面');
+      ok(/自动登录未成功，请手动完成/.test(src), '失败才开界面');
 
       console.log('--- 5e) 全部注入 JS 语法必须正确（防回归）---');
       const jsFiles = [

@@ -4510,6 +4510,14 @@ window.P = {
    */
   login: function(){
     if(!has()){ try{ window.TricyBridge.login(); }catch(e){} return; }
+    // 已有续期在跑 → 等它结果，不重复发起（日志里曾出现排队后误弹页面）
+    var busy = false;
+    try{ busy = !!(window.TricyBridge.sessionBusy && window.TricyBridge.sessionBusy()); }catch(e){}
+    if(busy){
+      toast2('正在自动登录中，请稍候…');
+      setTimeout(function(){ P.login(); }, 3000);
+      return;
+    }
     toast2('正在后台登录…');
     var id = 'b' + (++asyncSeq);
     var p = new Promise(function(resolve){
@@ -4523,8 +4531,36 @@ window.P = {
         toast2('已自动登录');
         reloadAll(true);
         setTimeout(renderMe, 800);
+        return;
+      }
+      // 后台失败：先再重试一次（填表偶发失败很常见），仍失败才开界面。
+      // 之前的逻辑是一次失败就弹页面，用户会看到网页莫名其妙跳出来。
+      if(!P._loginRetry){
+        P._loginRetry = true;
+        toast2('正在重试后台登录…');
+        setTimeout(function(){
+          P._loginRetry = false;
+          var id2 = 'b' + (++asyncSeq);
+          var p2 = new Promise(function(resolve){
+            asyncWaiters[id2] = { resolve: resolve, reject: function(){ resolve(null); } };
+            try{ window.TricyBridge.backgroundLogin(id2); }
+            catch(e){ delete asyncWaiters[id2]; resolve(null); }
+            setTimeout(function(){ if(asyncWaiters[id2]){ delete asyncWaiters[id2]; resolve(null); } }, 90000);
+          });
+          p2.then(function(r2){
+            if(r2 && r2.ok){
+              toast2('已自动登录');
+              reloadAll(true);
+              setTimeout(renderMe, 800);
+            } else {
+              // 二次仍失败 → 才让用户手动
+              toast2('自动登录未成功，请手动完成');
+              try{ window.TricyBridge.login(); }catch(e){}
+            }
+          });
+        }, 1500);
       } else {
-        // 后台搞不定 → 打开可见登录页
+        toast2('自动登录未成功，请手动完成');
         try{ window.TricyBridge.login(); }catch(e){}
       }
     });

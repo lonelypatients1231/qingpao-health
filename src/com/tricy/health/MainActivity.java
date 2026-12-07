@@ -574,17 +574,40 @@ public class MainActivity extends Activity {
           + "if(!pw&&t==='password'){pw=b;continue;}"
           + "if(!ac&&(t==='text'||t==='tel'||t==='email'||t==='number')&&!b.readOnly){ac=b;}}"
           + "if(!pw||!ac)return 'noform';"
-          + "function set(el,val){el.focus();el.value=val;"
+          + "function set(el,val){"
+          + "el.focus();"
+          // 用原生 setter 绕过 React/Vue 的 value 拦截（华为前端是框架渲染，
+          // 直接 el.value= 不会触发框架的 onChange，导致「填了但没反应」）
+          + "try{var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;"
+          + "var dsc=Object.getOwnPropertyDescriptor(proto,'value');"
+          + "if(dsc&&dsc.set)dsc.set.call(el,val);else el.value=val;}catch(e){el.value=val;}"
           + "el.dispatchEvent(new Event('input',{bubbles:true}));"
           + "el.dispatchEvent(new Event('change',{bubbles:true}));"
-          + "el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));}"
+          + "el.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true}));"
+          + "el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));"
+          + "el.dispatchEvent(new Event('blur',{bubbles:true}));}"
           + "set(ac,'" + acc + "');set(pw,'" + pwd + "');"
-          + "var btns=[],els=d.querySelectorAll('button,a,div,span'),texts=['登录','登 录','立即登录','确定','Log in','Sign in'];"
+          // 提交策略：多路并发，哪条能过就用哪条
+          + "var done=false;"
+          // ① 找登录按钮点
+          + "var btns=[],els=d.querySelectorAll('button,a,div,span,input[type=submit]'),"
+          + "texts=['登录','登 录','立即登录','确定','Log in','Sign in','Log In'];"
           + "for(i=0;i<els.length;i++){var e=els[i];if(!e)continue;"
           + "var v=(e.innerText||e.textContent||e.value||'').trim();if(!v)continue;"
           + "for(var j=0;j<texts.length;j++){if(v===texts[j]){btns.push(e);break;}}}"
-          + "if(!btns.length)return 'filled_no_button';"
-          + "btns[0].click();return 'submitted';"
+          + "if(btns.length){try{btns[0].click();done=true;}catch(e){}}"
+          // ② 直接 submit 表单（覆盖框架忽略 click 的情况）
+          + "if(!done){var f=ac.form||pw.form;"
+          + "if(f){try{"
+          + "(f.requestSubmit?f.requestSubmit():f.submit());done=true;"
+          + "}catch(e){try{f.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));done=true;}catch(e2){}}}}"
+          // ③ 兜底：对密码框发 Enter
+          + "if(!done){try{"
+          + "pw.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,key:'Enter',keyCode:13,which:13}));"
+          + "pw.dispatchEvent(new KeyboardEvent('keypress',{bubbles:true,key:'Enter',keyCode:13,which:13}));"
+          + "pw.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true,key:'Enter',keyCode:13,which:13}));"
+          + "done=true;}catch(e){}}"
+          + "return done?'submitted':'filled_no_action';"
           + "}catch(e){return 'err:'+e.message;}})()";
         try {
             probe.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
@@ -700,6 +723,11 @@ public class MainActivity extends Activity {
         }
 
         /** 打开内置登录浏览器。 */
+        /** 是否有续期/后台登录正在进行（前端用来避免重复发起） */
+        @JavascriptInterface public boolean sessionBusy() {
+            return renewing;
+        }
+
         /** 当前版本号（给页面显示/比对用） */
         @JavascriptInterface public String appVersion() {
             return Logger.BuildInfo.version(MainActivity.this);
