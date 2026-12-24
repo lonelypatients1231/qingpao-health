@@ -1,7 +1,7 @@
-# 轻跑 v6.3.2 发布包校验
-# 生成时间: 2026-12-07 18:21:50
+# 轻跑 v6.3.3 发布包校验
+# 生成时间: 2026-12-24 23:45:00
 # 包名: com.tricy.health
-# versionCode: 67
-# versionName: 6.3.2
+# versionCode: 68
+# versionName: 6.3.3
 
-e2b2aff3f0c5e9b475722495110b7569519101ed3e46c7ad878a894ef272da9f  Qingpao-Health-v6.3.2.apk
+5937dc2d277075de4f244bfba28551a25fbf8000f446cffcde31cb009932c12c  Qingpao-Health-v6.3.3.apk

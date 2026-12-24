@@ -133,27 +133,12 @@ public class MainActivity extends Activity {
             }
         }, 2000);
 
-        // 启动后自动续期：华为 token 约 1 小时过期，
-        // 之前只在取数失败时才续，用户会先看到「数据过期，请登录」。
-        // 现在启动就静默换新，正常情况下用户无感。
+        // 启动时自动续期：华为 token 约 1 小时过期。
+        // 只自动尝试一次（带冷却），成功后前端自动刷新；
+        // 失败不反复重试，由用户点一个「登录」按钮进入登录页。
         if (SessionStore.hasToken(this) && SessionStore.tokenMaybeExpired(this)) {
             Logger.i("App", "令牌可能过期 → 启动时自动续期");
-            renewTokenAsync(new RenewCallback() {
-                @Override public void done(String t) {
-                    if (t != null && t.length() > 20) {
-                        SessionStore.saveToken(MainActivity.this, t, 0);
-                        SessionStore.saveCookies(MainActivity.this);
-                        Logger.i("App", "启动续期成功");
-                        // 通知前端：token 已换好，可以重新取数了。
-                        // 之前没有这一步，前端仍以为未登录，页面上一直显示
-                        // 「登录已失效」，直到用户手动操作才刷新。
-                        runJs("window.__onRenewed && window.__onRenewed()");
-                    } else {
-                        Logger.w("App", "启动续期失败，需重新登录");
-                        runJs("window.__onRenewFailed && window.__onRenewFailed()");
-                    }
-                }
-            });
+            autoRenew("启动");
         }
         web.addJavascriptInterface(bridge, "TricyBridge");
         web.loadUrl("file:///android_asset/www/index.html");
@@ -167,6 +152,9 @@ public class MainActivity extends Activity {
             if (tok != null && tok.length() > 20) {
                 putPrefOuter("token", tok);
                 putPrefOuter("token_at", String.valueOf(System.currentTimeMillis()));
+                // 用户手动登录成功：重新允许之后的自动续期
+                autoRenewFailed = false;
+                lastAutoRenewAt = 0;
                 // 回到页面重新取数
                 main.postDelayed(new Runnable() {
                     public void run() {
@@ -248,6 +236,22 @@ public class MainActivity extends Activity {
             new java.util.ArrayList<RenewCallback>();
     private final android.os.Handler renewHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
+    /** 隐藏探测页的 25 秒总超时；结束时要移除，否则每次续期都会在 60 秒后再报一次失败。 */
+    private Runnable renewTimeout = null;
+    /** 自动续期的触发冷却，防止多处同时发现 token 过期后反复开探测页。 */
+    private long lastAutoRenewAt = 0;
+    private static final long AUTO_RENEW_COOLDOWN_MS = 15000L;
+    /** 自动续期最多推进几轮（每轮约 1.5 秒），超过就交给用户手动登录。 */
+    private static final int MAX_RENEW_ROUNDS = 5;
+    /** 隐藏探测页最多自动提交几次登录表单，避免用旧密码反复撞华为风控。 */
+    private static final int MAX_PROBE_SUBMITS = 2;
+    private int probeSubmits = 0;
+    private static final long RENEW_TIMEOUT_MS = 25000L;
+    /**
+     * 自动续期失败后置 true：本次"掉登录"期间不再自动尝试，
+     * 等用户手动进登录页成功后再清掉。避免定时刷新/多处 401 反复触发探测页。
+     */
+    private boolean autoRenewFailed = false;
 
     /**
      * 静默续期：在当前页面（已带 Cookie）里访问 TrainingCamp，
@@ -290,6 +294,12 @@ public class MainActivity extends Activity {
             return;
         }
         renewing = true;
+        probeSubmits = 0;
+        // 关键：发起这次续期的回调也要加入等待队列。
+        // 之前只有「续期进行中再来的调用方」会被加入队列，发起者自己的回调在
+        // finishRenew 时被丢掉 —— 于是探测页明明拿到了 token，却没人保存，
+        // 日志里表现为「续期结束 result=成功 等待者=0」，随后又发起一次续期。
+        if (cb != null) renewWaiters.add(cb);
         final String rt = SessionStore.refreshToken(this);
         Logger.i("Renew", "续期开始，refresh_token=" + (rt != null && rt.length() > 10 ? "有" : "无"));
         if (rt != null && rt.length() > 10) {
@@ -335,6 +345,10 @@ public class MainActivity extends Activity {
             return;
         }
         renewing = false;
+        if (renewTimeout != null) {
+            renewHandler.removeCallbacks(renewTimeout);
+            renewTimeout = null;
+        }
         final String t = token;
         final java.util.List<RenewCallback> list =
                 new java.util.ArrayList<RenewCallback>(renewWaiters);
@@ -345,6 +359,51 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 for (RenewCallback c : list) {
                     try { c.done(t); } catch (Exception ignore) { }
+                }
+            }
+        });
+    }
+
+    /**
+     * 自动续期（启动或取数 401 时触发）。
+     * 同一时刻只跑一个隐藏 WebView；短时间内重复触发直接忽略。
+     * 成功 → 保存新 token 并通知前端刷新；失败 → 通知前端，让用户点「登录」。
+     */
+    private void autoRenew(final String reason) {
+        // 统一在主线程访问 renewing / lastAutoRenewAt
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { autoRenew(reason); }
+            });
+            return;
+        }
+        if (renewing) {
+            Logger.i("Renew", "自动续期已在进行，忽略重复触发（" + reason + "）");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (autoRenewFailed) {
+            Logger.i("Renew", "自动续期已失败过，等用户手动登录（" + reason + "）");
+            return;
+        }
+        if (now - lastAutoRenewAt < AUTO_RENEW_COOLDOWN_MS) {
+            Logger.i("Renew", "自动续期冷却中，忽略重复触发（" + reason + "）");
+            return;
+        }
+        lastAutoRenewAt = now;
+        Logger.i("Renew", "自动续期开始（" + reason + "）");
+        renewTokenAsync(new RenewCallback() {
+            @Override public void done(String t) {
+                if (t != null && t.length() > 20) {
+                    SessionStore.saveToken(MainActivity.this, t, 0);
+                    SessionStore.saveCookies(MainActivity.this);
+                    autoRenewFailed = false;
+                    Logger.i("Renew", "自动续期成功");
+                    runJs("window.__onRenewed && window.__onRenewed()");
+                } else {
+                    autoRenewFailed = true;
+                    Logger.w("Renew", "自动续期失败，等用户手动登录");
+                    runJs("window.__onRenewFailed && window.__onRenewFailed()");
                 }
             }
         });
@@ -479,17 +538,21 @@ public class MainActivity extends Activity {
             Logger.i("Renew", "开始静默续期，打开 TrainingCamp");
             probe.loadUrl("https://health.cloud.huawei.com/TrainingCamp");
 
-            // 总超时：12 秒没结果就放弃，避免一直挂着
-            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            // 总超时：25 秒没结果就放弃。
+            // 之前挂的是「不可取消的 60 秒定时器」，即使续期已经成功结束，
+            // 60 秒后仍会再打一次超时日志并销毁探测页，看起来像又在反复重试。
+            renewTimeout = new Runnable() {
                 @Override public void run() {
+                    renewTimeout = null;
                     if (finished[0]) return;
                     finished[0] = true;
-                    Logger.w("Renew", "静默续期超时（60s 内没拿到 token）");
+                    Logger.w("Renew", "静默续期超时（" + (RENEW_TIMEOUT_MS / 1000) + "s 内没拿到 token）");
                     Logger.w("Renew", "提示：可能探测页未被华为认可，或 JS 回调未返回");
                     cleanup(probe);
                     finishRenew(null);
                 }
-            }, 60000);
+            };
+            renewHandler.postDelayed(renewTimeout, RENEW_TIMEOUT_MS);
         } catch (Exception e) {
             Logger.e("Renew", "静默续期异常", e);
             finishRenew(null);
@@ -537,7 +600,7 @@ public class MainActivity extends Activity {
      */
     private void clickLoginInProbe(final android.webkit.WebView probe,
                                    final RenewCallback cb, final int round) {
-        if (round > 12) {
+        if (round > MAX_RENEW_ROUNDS) {
             Logger.w("Renew", "登录流程推进失败，放弃（round=" + round + "）");
             cleanup(probe);
             finishRenew(null);
@@ -614,6 +677,16 @@ public class MainActivity extends Activity {
     /** 在探测页的账号密码表单里填入已保存凭据并提交 */
     private void fillProbeForm(final android.webkit.WebView probe,
                                final RenewCallback cb, final int round) {
+        // 华为风控对「同一会话反复提交同一份旧密码」很敏感。
+        // 日志里出现 round=2..12 连续 submitted，实际每次都没有换到 token。
+        // 只允许提交 2 次，之后交给用户手动登录。
+        if (++probeSubmits > MAX_PROBE_SUBMITS) {
+            Logger.w("Renew", "自动填表已提交 " + MAX_PROBE_SUBMITS
+                    + " 次仍失败，停止重试，交给用户手动登录");
+            cleanup(probe);
+            finishRenew(null);
+            return;
+        }
         final String[] cred = CredentialStore.load(this);
         if (cred == null || cred[0] == null || cred[0].isEmpty()
                 || cred[1] == null || cred[1].isEmpty()) {
@@ -783,12 +856,6 @@ public class MainActivity extends Activity {
             putPref("token_at", "0");
         }
 
-        /** 打开内置登录浏览器。 */
-        /** 是否有续期/后台登录正在进行（前端用来避免重复发起） */
-        @JavascriptInterface public boolean sessionBusy() {
-            return renewing;
-        }
-
         /** 当前版本号（给页面显示/比对用） */
         @JavascriptInterface public String appVersion() {
             return Logger.BuildInfo.version(MainActivity.this);
@@ -888,62 +955,6 @@ public class MainActivity extends Activity {
             new Thread(new Runnable() {
                 @Override public void run() { doDownloadUpdate(url, name, id); }
             }, "tricy-update-dl").start();
-        }
-
-        /**
-         * 纯后台登录：不打开任何界面，用隐藏 WebView 走完 CAS 流程。
-         * 成功则直接写入 token 并通知前端；失败则回调需要人工介入。
-         */
-        @JavascriptInterface public void backgroundLogin(final String id) {
-            Logger.i("Login", "后台登录开始");
-            // ⚠️ 先验证现有 token 是否真的失效。
-            // 之前每次点登录都直接跑浏览器流程（约 10-20 秒，还容易被风控），
-            // 明明 token 还有效却白跑一遍，日志里因此出现连续两次成功续期。
-            new Thread(new Runnable() {
-                @Override public void run() {
-                    String cur = SessionStore.token(MainActivity.this);
-                    boolean usable = false;
-                    if (cur != null && cur.length() > 20) {
-                        try {
-                            Api.overview(cur, getPref("tz", "+0800"), 1);
-                            usable = true;
-                        } catch (Exception ignore) { }
-                    }
-                    Logger.i("Login", "现有 token 有效性=" + usable);
-                    if (usable) {
-                        JSONObject ok = new JSONObject();
-                        try { ok.put("ok", true); ok.put("reused", true); } catch (Exception ignore) { }
-                        Logger.i("Login", "token 仍有效，直接复用，不跑浏览器");
-                        deliver(id, ok.toString());
-                        return;
-                    }
-                    // 真失效才走浏览器
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() {
-                            renewTokenAsync(new RenewCallback() {
-                                @Override public void done(String t) {
-                                    JSONObject r = new JSONObject();
-                                    try {
-                                        if (t != null && t.length() > 20) {
-                                            putPref("token", t);
-                                            SessionStore.saveToken(MainActivity.this, t, 0);
-                                            SessionStore.saveCookies(MainActivity.this);
-                                            r.put("ok", true);
-                                            Logger.i("Login", "后台登录成功");
-                                        } else {
-                                            r.put("ok", false);
-                                            r.put("needManual", true);
-                                            r.put("error", "需要人工验证（验证码或密码）");
-                                            Logger.w("Login", "后台登录失败，需要人工");
-                                        }
-                                    } catch (Exception ignore) { }
-                                    deliver(id, r.toString());
-                                }
-                            });
-                        }
-                    });
-                }
-            }, "tricy-login-check").start();
         }
 
         @JavascriptInterface public void login() {
@@ -1294,37 +1305,6 @@ public class MainActivity extends Activity {
             catch (Exception e) { return "{}"; }
         }
 
-        /** 手动触发静默续期（用 Cookie 换新令牌） */
-        @JavascriptInterface public void sessionRenew(final String id) {
-            // ⚠️ JS Bridge 跑在后台线程，创建 WebView / 挂 View 必须在主线程，
-            // 否则抛 "Calling methods on another thread than the UI thread"。
-            runOnUiThread(new Runnable() {
-                @Override public void run() {
-                    doRenew(id);
-                }
-            });
-        }
-
-        private void doRenew(final String id) {
-            renewTokenAsync(new RenewCallback() {
-                @Override public void done(String t) {
-                    JSONObject r = new JSONObject();
-                    try {
-                        if (t != null && t.length() > 20) {
-                            putPref("token", t);
-                            SessionStore.saveToken(MainActivity.this, t, 0);
-                            SessionStore.saveCookies(MainActivity.this);
-                            r.put("ok", true);
-                        } else {
-                            r.put("ok", false);
-                            r.put("error", "续期失败，需要重新登录");
-                        }
-                    } catch (Exception ignore) { }
-                    deliver(id, r.toString());
-                }
-            });
-        }
-
         // ---------------- 调试日志 ----------------
 
         /** 读日志文本 */
@@ -1556,11 +1536,16 @@ public class MainActivity extends Activity {
                 out.put("at", System.currentTimeMillis());
                 return out.toString();
             } catch (Api.HttpError he) {
-                if (he.code == 401) return fail("华为返回 401，登录态已失效", true);
+                if (he.code == 401) {
+                    Logger.w("Fetch", "令牌失效 kind=" + kind + " → 自动续期");
+                    autoRenew("取数401");
+                    return fail("华为返回 401，登录态已失效", true);
+                }
                 return fail(he.getMessage(), false);
             } catch (RuntimeException re) {
                 if ("AUTH_EXPIRED".equals(re.getMessage())) {
-                    Logger.w("Fetch", "令牌失效 kind=" + kind + " → 异步续期");
+                    Logger.w("Fetch", "令牌失效 kind=" + kind + " → 自动续期");
+                    autoRenew("取数401");
                     return fail("登录态已失效", true);
                 }
                 return fail(re.getMessage(), false);

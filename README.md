@@ -122,6 +122,7 @@ HRV 40%  +  静息心率 25%  +  睡眠 25%  +  压力 10%  +  近期负荷 10%
 2. 每次启动注入 Cookie 到 `CookieManager`
 3. 令牌过期时开一个 1×1 透明的隐藏 WebView 打开 TrainingCamp，**自动点「登录」** —— 设备已信任时华为直接放行，无需密码验证码
 4. 拿到新 token 后写回本地
+5. 自动续期只尝试一次（5 轮、25 秒超时、失败后本次会话不再自动重试）；需要人工时点右上角「点击登录」，登录页只预填已保存的账号密码，由用户点一下「登录」
 
 > 关键坑：`evaluateJavascript` 的回调在**未挂载到窗口**的 WebView 上不会返回，必须 `addView` 到 `decorView`。
 
@@ -134,7 +135,10 @@ PBKDF2-HMAC-SHA1(12000, 设备指纹) → AES-256 密钥
 AES/GCM/NoPadding + 随机 IV + 128bit tag
 ```
 
-设备指纹来自 `MODEL|DEVICE|FINGERPRINT|packageName|versionName`，换设备无法解密。
+设备指纹来自 `MODEL|DEVICE|FINGERPRINT|packageName`，换设备无法解密。
+
+> 注意：设备指纹**不能**包含 `versionName`。旧版本曾把它拼进去，导致每次升级后
+> 已保存的密码都解不开；新版本会在首次读取时自动尝试用旧因子解密并迁移。
 
 ---
 
@@ -253,7 +257,7 @@ echo "node test_{chart,score,app,integration,realdata,nap,store,ui,plan,fit,chat
 tricy-health-app/
 ├── src/com/tricy/health/
 │   ├── MainActivity.java      WebView 宿主 + JS Bridge
-│   ├── LoginActivity.java     内置登录页 + 自动填表
+│   ├── LoginActivity.java     内置登录页 + 自动预填（不自动提交）
 │   ├── Api.java               华为云 API 客户端
 │   ├── SessionStore.java      会话固化（Cookie/Token）
 │   ├── CredentialStore.java   AES-GCM 凭据加密

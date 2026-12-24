@@ -51,7 +51,13 @@ public final class CredentialStore {
         return c.getSharedPreferences(PREF, Context.MODE_PRIVATE);
     }
 
-    /** 设备绑定因子：把凭据绑到这台机器，拷贝到别的设备无法解密 */
+    /**
+     * 设备绑定因子：把凭据绑到这台机器，拷贝到别的设备无法解密。
+     *
+     * ⚠️ 注意：这里绝不能包含 versionName！
+     * 之前把版本号拼进了因子，结果每次发新版（6.3.2 → 6.3.3）密钥就变了，
+     * 用户已保存的密码全部解不开 —— 表现就是「明明保存了密码，升级后又要重输」。
+     */
     private static byte[] deviceFactor(Context c) {
         StringBuilder sb = new StringBuilder();
         try {
@@ -59,14 +65,34 @@ public final class CredentialStore {
             sb.append(android.os.Build.DEVICE).append('|');
             sb.append(android.os.Build.FINGERPRINT).append('|');
             sb.append(c.getPackageName()).append('|');
-            // 应用签名摘要，防止换壳复用
-            try {
-                android.content.pm.PackageInfo pi = c.getPackageManager()
-                        .getPackageInfo(c.getPackageName(), 0);
-                sb.append(pi.versionName).append('|');
-            } catch (Exception ignore) { }
         } catch (Exception ignore) { }
         return sb.toString().getBytes(Charset.forName("UTF-8"));
+    }
+
+    /** 旧版（把 versionName 拼进因子）的因子，仅用于兼容迁移旧密文 */
+    private static byte[] legacyDeviceFactor(Context c, String versionName) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            sb.append(android.os.Build.MODEL).append('|');
+            sb.append(android.os.Build.DEVICE).append('|');
+            sb.append(android.os.Build.FINGERPRINT).append('|');
+            sb.append(c.getPackageName()).append('|');
+            sb.append(versionName).append('|');
+        } catch (Exception ignore) { }
+        return sb.toString().getBytes(Charset.forName("UTF-8"));
+    }
+
+    /** 历史上可能出现过的版本号（从 5.5.0 开始），用于尝试解旧密文 */
+    private static final String[] LEGACY_VERSIONS = {
+        "5.5.0", "6.0.0", "6.1.0", "6.2.0", "6.3.0", "6.3.1", "6.3.2"
+    };
+
+    private static String currentVersion(Context c) {
+        try {
+            android.content.pm.PackageInfo pi = c.getPackageManager()
+                    .getPackageInfo(c.getPackageName(), 0);
+            return pi.versionName == null ? "" : pi.versionName;
+        } catch (Exception e) { return ""; }
     }
 
     private static byte[] salt(Context c) {
@@ -82,8 +108,11 @@ public final class CredentialStore {
     }
 
     private static SecretKey deriveKey(Context c) throws Exception {
+        return deriveKeyFrom(deviceFactor(c), c);
+    }
+
+    private static SecretKey deriveKeyFrom(byte[] factor, Context c) throws Exception {
         byte[] salt = salt(c);
-        byte[] factor = deviceFactor(c);
         PBEKeySpec spec = new PBEKeySpec(
                 new String(factor, Charset.forName("UTF-8")).toCharArray(),
                 salt, ITERATIONS, KEY_BITS);
@@ -140,16 +169,62 @@ public final class CredentialStore {
             byte[] blob = Base64.decode(b64, Base64.NO_WRAP);
             if (blob.length <= IV_LEN) return null;
 
-            byte[] iv = java.util.Arrays.copyOfRange(blob, 0, IV_LEN);
-            byte[] enc = java.util.Arrays.copyOfRange(blob, IV_LEN, blob.length);
-            Cipher ci = Cipher.getInstance("AES/GCM/NoPadding");
-            ci.init(Cipher.DECRYPT_MODE, deriveKey(c), new GCMParameterSpec(TAG_BITS, iv));
-            byte[] plain = ci.doFinal(enc);
-            JSONObject o = new JSONObject(new String(plain, Charset.forName("UTF-8")));
+            String decoded = decryptBlob(blob, deriveKey(c));
+            boolean migrated = false;
+            if (decoded == null) {
+                // 兼容旧版：旧密文的因子拼了 versionName。
+                // 依次尝试当前版本号和历史版本号，成功就顺手迁移到新密钥。
+                java.util.List<String> versions = new java.util.ArrayList<String>();
+                String cur = currentVersion(c);
+                if (!cur.isEmpty()) versions.add(cur);
+                for (String v : LEGACY_VERSIONS) if (!versions.contains(v)) versions.add(v);
+                for (String v : versions) {
+                    try {
+                        decoded = decryptBlob(blob, deriveKeyFrom(legacyDeviceFactor(c, v), c));
+                    } catch (Exception ignore) { decoded = null; }
+                    if (decoded != null) {
+                        Logger.i("Cred", "旧版凭据已迁移到新密钥（原版本 " + v + "）");
+                        migrated = true;
+                        break;
+                    }
+                }
+            }
+            if (decoded == null) return null;
+            JSONObject o = new JSONObject(decoded);
             String acc = o.optString("account", "");
             String pwd = o.optString("password", "");
             if (acc.isEmpty()) return null;
+            if (migrated) {
+                // 用新密钥重新落盘，避免下次还要逐个试旧版本
+                try {
+                    JSONObject nu = new JSONObject();
+                    nu.put("account", acc);
+                    nu.put("password", pwd);
+                    nu.put("at", System.currentTimeMillis());
+                    byte[] iv = new byte[IV_LEN];
+                    new SecureRandom().nextBytes(iv);
+                    Cipher ci = Cipher.getInstance("AES/GCM/NoPadding");
+                    ci.init(Cipher.ENCRYPT_MODE, deriveKey(c), new GCMParameterSpec(TAG_BITS, iv));
+                    byte[] enc = ci.doFinal(nu.toString().getBytes(Charset.forName("UTF-8")));
+                    byte[] nb = new byte[iv.length + enc.length];
+                    System.arraycopy(iv, 0, nb, 0, iv.length);
+                    System.arraycopy(enc, 0, nb, iv.length, enc.length);
+                    p.edit().putString(K_BLOB, Base64.encodeToString(nb, Base64.NO_WRAP)).apply();
+                } catch (Exception ignore) { }
+            }
             return new String[]{acc, pwd};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String decryptBlob(byte[] blob, SecretKey key) {
+        try {
+            byte[] iv = java.util.Arrays.copyOfRange(blob, 0, IV_LEN);
+            byte[] enc = java.util.Arrays.copyOfRange(blob, IV_LEN, blob.length);
+            Cipher ci = Cipher.getInstance("AES/GCM/NoPadding");
+            ci.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
+            return new String(ci.doFinal(enc), Charset.forName("UTF-8"));
         } catch (Exception e) {
             return null;
         }

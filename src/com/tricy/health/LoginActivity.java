@@ -29,8 +29,8 @@ import android.widget.TextView;
  * 与原插件 headless 浏览器的差别：登录窗口直接暴露给用户，验证码等都能在
  * 原生 WebView 里正常完成，不需要 WebUI 中转。
  *
- * 安全：不自动填账号密码、不读取用户输入的任何凭据，只读页面自己拿到的
- * accessToken（本机本会话令牌）。
+ * 安全：只把用户明确选择保存的账号密码预填到华为登录页，不自动提交；
+ * 不读取用户临时输入的凭据，只读页面自己拿到的 accessToken（本机本会话令牌）。
  */
 public class LoginActivity extends Activity {
 
@@ -43,13 +43,12 @@ public class LoginActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean done = false;
     private int attempts = 0;
-    private boolean autoTried = false;
     /** 填表尝试次数（每次页面加载递增，避免无限循环） */
     private int fillAttempts = 0;
-    /** 是否已有一条 advanceLogin 链在跑（防止每次 onPageFinished 都启新链，
-     *  日志里曾出现十几条重复的「推进登录 attempt=N」并行执行） */
-    private boolean advancing = false;
-    private boolean loginPageReached = false;
+    /** 从 TrainingCamp 首页跳到 CAS 表单页的入口点击次数（只代点入口，不提交） */
+    private int entryClicks = 0;
+    /** 是否已有一条预填轮询链在跑，防止 SPA 多次 onPageFinished 重复启动 */
+    private boolean prefilling = false;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -147,30 +146,32 @@ public class LoginActivity extends Activity {
             }
             @Override public void onPageFinished(WebView v, String url) {
                 bar.setVisibility(View.GONE);
-                // 有已保存凭据 → 自动填表并点登录（验证码/二次验证仍由用户完成）
+                // 登录页只做一件事：把已保存的账号密码填进去，不自动提交。
+                // 用户明确要求：自己进登录页点一下「登录」，比让 App 反复
+                // 自动尝试快得多，也不会因为旧密码/风控被卡住。
                 //
-                // ⚠️ 旧逻辑只在 onPageFinished 判断一次，但华为登录页是 JS 渲染的 SPA：
-                //    那一刻 DOM 里可能还没有输入框 → 填表直接放弃 → 用不了已存的密码。
-                //    现在改成轮询等待表单出现（最多约 8 秒），出现就填。
-                // ⚠️ 关键：不能在「第一次 onPageFinished」就锁死 autoTried。
-                // 流程往往是：TrainingCamp 首页 → 点登录 → CAS 认证页（才有表单）。
-                // 旧逻辑在首页那次就把 autoTried 置 true，导致后面真正的登录页不填表，
-                // 用户看到的就是「明明存了密码还要手输」。
-                // 现在：每次页面加载都尝试一次（有节流保护），直到填表成功或超时。
-                if (CredentialStore.hasUsable(LoginActivity.this) && fillAttempts < 8) {
-                    fillAttempts++;
-                    status.setText("正在用已保存的账号自动登录…");
-                    advanceLogin(0);
+                // 首次打开是 TrainingCamp 首页（只有「登录」按钮），
+                // 用户点一下后才跳到 CAS 表单页；因此只在登录页 URL 上尝试预填，
+                // 并轮询等 SPA 表单渲染出来。
+                if (CredentialStore.hasUsable(LoginActivity.this) && fillAttempts < 8
+                        && looksLikeLoginPage(url)) {
+                    if (!prefilling) {
+                        prefilling = true;
+                        fillAttempts++;
+                        status.setText("正在填入已保存的账号密码…");
+                        waitFormThenFill(0);
+                    }
                     return;
                 }
-                if (autoLoginMode) {
-                    // 信任设备模式：可能要多点几次（页面会先渲染、再跳转）
-                    status.setText("正在用已保存的登录态自动登录…");
-                    maybeClickLogin();
-                } else {
-                    maybeClickLogin();
-                    status.setText("请在页面内完成华为账号登录");
+                // TrainingCamp 首页只有一个「登录」入口，点一下才会跳到
+                // 已预填的 CAS 表单页。这里只代点一次入口按钮（不提交表单），
+                // 让用户进来后只需点一下「登录」。
+                if (!looksLikeLoginPage(url) && entryClicks < 1 && !done) {
+                    entryClicks++;
+                    openLoginEntry();
+                    return;
                 }
+                status.setText("请在页面内点「登录」，已保存的账号密码会自动填入");
             }
             @Override public boolean shouldOverrideUrlLoading(WebView v, String url) {
                 return false;
@@ -186,9 +187,8 @@ public class LoginActivity extends Activity {
         // 关键顺序：先把已保存的 Cookie 注入，再加载页面。
         // 参考项目实证：华为认「信任设备」，带 CASTGC 进入后点一次登录就能放行，
         // 不需要密码也不需要验证码。
-        boolean hasSso = SessionStore.restoreCookies(this);
-        autoLoginMode = hasSso && !CredentialStore.enabled(this);
-        if (hasSso) status.setText("正在用已保存的登录态自动登录…");
+        SessionStore.restoreCookies(this);
+        status.setText("请在页面内点「登录」，已保存的账号密码会自动填入");
 
         web.loadUrl(TRAINING_CAMP);
         handler.post(poll);
@@ -203,10 +203,6 @@ public class LoginActivity extends Activity {
                 // 每次轮询顺便抓一次表单输入（页面跳转前就要拿到）
                 captureFormValues();
                 captureRefreshToken();
-                // 信任设备模式：页面可能还没渲染出按钮，持续尝试点击直到拿到 token
-                if (autoLoginMode && attempts % 2 == 1 && attempts < 30 && !done) {
-                    maybeClickLogin();
-                }
                 web.evaluateJavascript(
                     "(function(){try{var t=sessionStorage.getItem('accessToken');"
                   + "return t&&t.trim()?t.trim():'';}catch(e){return '';}})()",
@@ -401,7 +397,7 @@ public class LoginActivity extends Activity {
         return s;
     }
 
-    /** 是否为华为账号登录页（含验证码页则不再自动操作） */
+    /** 是否为华为账号登录页（CAS 表单页） */
     private boolean looksLikeLoginPage(String url) {
         if (url == null) return false;
         String u = url.toLowerCase();
@@ -411,77 +407,30 @@ public class LoginActivity extends Activity {
             || u.contains("accounts");
     }
 
-    /**
-     * 自动填账号密码并点击登录。
-     * 注意：只在「账号/密码输入框都存在」时执行，验证码页不会有这些框，因此天然跳过。
-     */
-    /**
-     * 推进登录流程（可重复调用）：
-     *  · 页面有账号密码框 → 填入并提交
-     *  · 没有表单但有「登录」按钮 → 点它（进入 CAS 认证页）
-     *  · 验证码页 → 停下来让用户处理
-     */
-    private void advanceLogin(final int attempt) {
-        if (done || isFinishing()) return;
-        // attempt==0 表示新链起点：已有链在跑就不再启新的
-        if (attempt == 0) {
-            if (advancing) return;
-            advancing = true;
-        }
+    /** 点一下 TrainingCamp 首页的「登录」入口，跳到 CAS 表单页（不提交表单、不填凭据） */
+    private void openLoginEntry() {
         String js =
             "(function(){try{"
-          + "var d=document,inps=[].slice.call(d.querySelectorAll('input'));"
-          + "try{var ifs=d.querySelectorAll('iframe');"
-          + "for(var fi=0;fi<ifs.length;fi++){try{var cd=ifs[fi].contentDocument;"
-          + "if(cd)inps=inps.concat([].slice.call(cd.querySelectorAll('input')));}catch(e){}}}catch(e){}"
-          + "var pw=null,ac=null,i;"
-          + "for(i=0;i<inps.length;i++){var b=inps[i],t=(b.type||'').toLowerCase();"
-          + "if(!pw&&t==='password'){pw=b;continue;}"
-          + "if(!ac&&(t==='text'||t==='tel'||t==='email'||t==='number')&&!b.readOnly){ac=b;}}"
-          + "if(ac&&pw)return 'form';"
-          + "var bt2=d.body?d.body.innerText:'';"
-          + "if(/验证码/.test(bt2)&&bt2.indexOf('密码')<0)return 'verify';"
-          + "var texts=['登录','登 录','立即登录','Log in','Sign in'],cands=[],els=d.querySelectorAll('button,a,div,span');"
-          + "for(i=0;i<els.length;i++){var e=els[i];"
+          + "var texts=['登录','登 录','立即登录','Log in','Sign in'],els=document.querySelectorAll('button,a,div,span');"
+          + "var list=[];for(var i=0;i<els.length;i++){var e=els[i];"
           + "if(!e||e.offsetParent===null)continue;"
           + "var v=(e.innerText||e.textContent||e.value||'').trim();if(!v)continue;"
-          + "for(var j=0;j<texts.length;j++){if(v===texts[j]){cands.push(e);break;}}}"
-          + "if(cands.length){cands.sort(function(a,b){return (b.offsetWidth*b.offsetHeight)-(a.offsetWidth*a.offsetHeight);});"
-          + "cands[0].click();return 'clicked';}"
-          + "return 'wait';"
+          + "for(var j=0;j<texts.length;j++){if(v===texts[j]){list.push(e);break;}}}"
+          + "if(!list.length)return 'none';"
+          + "list.sort(function(a,b){return (b.offsetWidth*b.offsetHeight)-(a.offsetWidth*a.offsetHeight);});"
+          + "list[0].click();return 'entry';"
           + "}catch(e){return 'err:'+e.message;}})()";
         try {
             web.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
                 @Override public void onReceiveValue(String raw) {
-                    String r = unquote(raw);
-                    Logger.i("Login", "推进登录 attempt=" + attempt + " → " + r);
-                    if ("form".equals(r)) { advancing = false; autoFillAndSubmit(); return; }
-                    if ("verify".equals(r)) {
-                        advancing = false;
-                        status.setText("需要短信验证码，请输入（只需一次）");
-                        return;
-                    }
-                    if (attempt >= 12) {
-                        advancing = false;
-                        status.setText("请在页面内完成华为账号登录");
-                        return;
-                    }
-                    handler.postDelayed(new Runnable() {
-                        @Override public void run() { advanceLogin(attempt + 1); }
-                    }, 900);
+                    Logger.i("Login", "点登录入口 → " + unquote(raw));
                 }
             });
-        } catch (Exception e) {
-            if (attempt < 12) {
-                handler.postDelayed(new Runnable() {
-                    @Override public void run() { advanceLogin(attempt + 1); }
-                }, 900);
-            }
-        }
+        } catch (Exception ignore) { }
     }
 
     /**
-     * 等登录表单渲染出来再自动填。
+     * 等登录表单渲染出来再预填。
      * 华为是 SPA，表单可能晚几百毫秒到几秒才出现。
      */
     private void waitFormThenFill(final int attempt) {
@@ -499,12 +448,14 @@ public class LoginActivity extends Activity {
                     @Override public void onReceiveValue(String raw) {
                         String r = unquote(raw);
                         if ("ready".equals(r)) {
-                            Logger.i("Login", "表单已出现，开始自动填表");
-                            autoFillAndSubmit();
+                            Logger.i("Login", "表单已出现，预填账号密码（不自动提交）");
+                            prefilling = false;
+                            prefillCredentials();
                             return;
                         }
                         if (attempt >= 16) {          // 约 8 秒
                             Logger.w("Login", "等不到登录表单（" + attempt + " 次），交给用户手动输入");
+                            prefilling = false;
                             status.setText("请在页面内完成华为账号登录");
                             return;
                         }
@@ -522,7 +473,8 @@ public class LoginActivity extends Activity {
         }
     }
 
-    private void autoFillAndSubmit() {
+    /** 只把已保存的账号密码预填进登录表单，不提交（提交由用户点「登录」） */
+    private void prefillCredentials() {
         String[] cred = CredentialStore.load(this);
         if (cred == null || cred[0] == null || cred[0].isEmpty()) {
             status.setText("请在页面内完成华为账号登录");
@@ -541,27 +493,23 @@ public class LoginActivity extends Activity {
           + "if(!pw&&t==='password'){pw=b;continue;}"
           + "if(!ac&&(t==='text'||t==='tel'||t==='email'||t==='number')&&!b.readOnly){ac=b;}}"
           + "if(!ac||!pw)return 'noform';"
-          + "function set(el,val){el.focus();el.value=val;"
+          + "function set(el,val){el.focus();"
+          + "try{var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;"
+          + "var dsc=Object.getOwnPropertyDescriptor(proto,'value');"
+          + "if(dsc&&dsc.set)dsc.set.call(el,val);else el.value=val;}catch(e){el.value=val;}"
           + "el.dispatchEvent(new Event('input',{bubbles:true}));"
           + "el.dispatchEvent(new Event('change',{bubbles:true}));"
           + "el.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true}));}"
           + "set(ac,'" + acc + "');set(pw,'" + pwd + "');"
-          + "var cands=[],els=d.querySelectorAll('button,a,div,span'),texts=['登录','登 录','立即登录','Log in','Sign in'];"
-          + "for(i=0;i<els.length;i++){var e=els[i];if(!e)continue;"
-          + "var v=(e.innerText||e.textContent||e.value||'').trim();if(!v)continue;"
-          + "for(var j=0;j<texts.length;j++){if(v===texts[j]){cands.push(e);break;}}}"
-          + "if(!cands.length)return 'filled_no_button';"
-          + "cands[0].click();return 'ok';"
+          + "return 'filled';"
           + "}catch(e){return 'err:'+e.message;}})()";
         try {
             web.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
                 @Override public void onReceiveValue(String raw) {
                     String r = unquote(raw);
-                    Logger.i("Login", "自动填表 → " + r);
-                    if ("ok".equals(r)) {
-                        status.setText("已自动填入并提交，如出现验证码请手动完成");
-                    } else if ("filled_no_button".equals(r)) {
-                        status.setText("已自动填入账号密码，请点「登录」");
+                    Logger.i("Login", "预填账号密码 → " + r);
+                    if ("filled".equals(r)) {
+                        status.setText("已填入保存的账号密码，请点「登录」");
                     } else {
                         status.setText("请在页面内完成华为账号登录");
                     }
@@ -657,63 +605,11 @@ public class LoginActivity extends Activity {
         }
     }
 
-    /**
-     * 自动点「登录」。
-     *
-     * 流程对应参考项目的实证经验：
-     *   带 CASTGC Cookie 访问 TrainingCamp → 页面显示登录按钮 →
-     *   点一下 → 华为识别「信任设备」→ 直接下发 accessToken（无密码无验证码）
-     *
-     * 因此这里要：覆盖多种按钮形态、多次尝试、点完观察是否拿到 token。
-     */
-    private void maybeClickLogin() {
-        if (++autoClicks > 12) return;      // 最多点 12 次，防止死循环
-        String js =
-            "(function(){try{" +
-            "  var texts=['登录','登 录','立即登录','同意并登录','确认登录','Log in','Sign in','Log In'];" +
-            "  var cand=[].slice.call(document.querySelectorAll('button,a,div,span,input[type=submit]'))" +
-            "    .filter(function(e){" +
-            "      if(!e||e.offsetParent===null) return false;" +
-            "      var t=(e.innerText||e.value||'').trim();" +
-            "      if(!t) return false;" +
-            "      for(var i=0;i<texts.length;i++){ if(t===texts[i]) return true; }" +
-            "      return false;" +
-            "    });" +
-            "  // 优先挑最像主按钮的（宽高较大、在可视区中部）" +
-            "  cand.sort(function(a,b){ return (b.offsetWidth*b.offsetHeight)-(a.offsetWidth*a.offsetHeight); });" +
-            "  if(cand.length){" +
-            "    cand[0].click();" +
-            "    return 'clicked:'+((cand[0].innerText||cand[0].value||'').trim());" +
-            "  }" +
-            "  // 退一步：找「信任设备 / 同意」类按钮" +
-            "  var alt=[].slice.call(document.querySelectorAll('button,a'))" +
-            "    .filter(function(e){ return e.offsetParent!==null && /信任|同意|继续|确认/.test((e.innerText||'').trim()); });" +
-            "  if(alt.length){ alt[0].click(); return 'alt:'+alt[0].innerText.trim(); }" +
-            "  return 'none';" +
-            "}catch(e){return 'err:'+e.message;}})()";
-        try {
-            web.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
-                @Override public void onReceiveValue(String raw) {
-                    String r = unquote(raw);
-                    if (r != null && (r.startsWith("clicked") || r.startsWith("alt"))) {
-                        status.setText(autoLoginMode ? "正在自动登录（信任设备）…" : "已点击登录");
-                    }
-                    // 点完等一会儿再检查一次（页面可能跳转/渲染）
-                    if (!done && attempts < 120) handler.postDelayed(poll, 1200);
-                }
-            });
-        } catch (Exception ignore) { }
-    }
-
     private String pendingToken = null;
     /** 轮询期间抓到的表单凭据（登录后页面跳走了，就读不到了，必须先缓存） */
     private String capturedAccount = null;
     private String capturedPassword = null;
     private String capturedRefresh = null;
-    /** 本次是否为「靠信任设备免密自动登录」模式 */
-    private boolean autoLoginMode = false;
-    /** 自动点登录的次数上限，避免无限点 */
-    private int autoClicks = 0;
 
     /**
      * 登录成功。

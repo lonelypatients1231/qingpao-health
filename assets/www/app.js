@@ -329,10 +329,6 @@ function loadAll(force){
   setChip('loading');
   var d = HOME_DAYS();
   return callAsync('overview', d).then(function(r){
-    if(r && r.renewed){
-      // 主进程刚用 refresh_token 换到新令牌，立即重试一次（用户无感）
-      return loadAll(force);
-    }
     if(needAuth(r)) {
       jlog('WARN', 'Fetch', '登录态失效 loadAll（overview）');
       setChip('off');
@@ -2954,7 +2950,7 @@ function renderMe(){
       h.push('<div class="muted" style="font-size:11px;line-height:1.8;margin-top:2px">' +
         '· SSO 票据 ' + (sess.hasSso ? '已保存（可免密自动登录）' : '未保存') + '<br>' +
         '· 登录 Cookie ' + (sess.hasCookie ? '已保存' : '未保存') + '<br>' +
-        '· 当前令牌 ' + (sess.hasToken ? (sess.maybeExpired ? '可能已过期（点击续期）' : '有效') : '无') +
+        '· 当前令牌 ' + (sess.hasToken ? (sess.maybeExpired ? '可能已过期（点右上角「点击登录」）' : '有效') : '无') +
         '</div>');
     }
     // 自检：token 到底能不能被取数代码读到（回答「是不是真固化了」）
@@ -2976,20 +2972,14 @@ function renderMe(){
     h.push('<div class="help" style="margin-top:4px">' +
       '华为 access_token 约 1 小时过期；App 会把登录 Cookie（CASTGC 等）固化并在每次启动时注入，' +
       '配合「信任设备」可免密自动登录。</div>');
-    // 主操作：只留最常用的两个
-    h.push('<div class="act-row">' +
-      '<button class="btn wide-main" onclick="go(\'home\');reloadAll(true)">' +
-        '<span>刷新数据</span></button>' +
-      '<button class="btn wide-sub" onclick="P.login()">' +
-        '<span>' + (credOk ? '重新登录' : '登录华为账号') + '</span></button>' +
-      '</div>');
+    // 登录入口统一为顶栏右上角的「点击登录」按钮，
+    // 这里只保留状态展示，避免出现多个重复的登录/续期/重试入口。
+    h.push('<div class="help" style="margin-top:4px">' +
+      '需要重新登录时，点右上角「点击登录」进入华为登录页；' +
+      '已记住的账号密码会自动填入，点一下「登录」即可。</div>');
 
     // 次要操作：列表式，避免挤成一排
     h.push('<div class="act-list">');
-    h.push('<div class="act-item" onclick="P.renewSession()">' +
-      '<div class="ai-main"><div class="ai-t">续期登录态</div>' +
-      '<div class="ai-s">令牌过期时用它换新，避免重新登录</div></div>' +
-      '<span class="ai-arr">›</span></div>');
     h.push('<div class="act-item" onclick="P.showLoginDump()">' +
       '<div class="ai-main"><div class="ai-t">登录诊断</div>' +
       '<div class="ai-s">查看网页端保存了哪些登录信息</div></div>' +
@@ -3019,8 +3009,8 @@ function renderMe(){
     h.push('<div class="act-danger">' +
       '<button class="btn danger sm" onclick="P.logout()">退出登录</button></div>');
   } else {
-    h.push('<div class="muted" style="margin-bottom:10px">还没登录华为账号。登录后 App 会在内置浏览器打开华为官方页面，你完成登录后自动拿回访问令牌，所有数据只存本机。</div>'+
-      '<button class="btn wide" onclick="P.login()">登录华为账号</button>');
+    h.push('<div class="muted" style="margin-bottom:10px">还没登录华为账号。点右上角「点击登录」会打开华为官方登录页，' +
+      '已保存的账号密码会自动填入，完成登录后自动拿回访问令牌。所有数据只存本机。</div>');
     // 未登录也可以先录入，登录页会自动填入
     var credSaved = false;
     try{ credSaved = !!(has() && window.TricyBridge.credAvailable && window.TricyBridge.credAvailable()); }catch(e){}
@@ -4167,9 +4157,8 @@ function reloadAll(force){
       go(tab);
     } else {
       setChip('off');
-      $('#homeBody').innerHTML = '<div class="section"><div class="notice bad"><b>取数失败：</b>'+esc(msg)+'</div>'+
-        '<div class="rowend"><button class="btn" onclick="reloadAll(true)">重试</button>'+
-        '<button class="btn ghost" onclick="P.login()">重新登录</button></div></div>';
+      $('#homeBody').innerHTML = '<div class="section"><div class="notice bad"><b>取数失败：</b>'+esc(msg)+
+        '<br><span class="muted">登录过期的话，点右上角「点击登录」重新登录</span></div></div>';
     }
   });
 }
@@ -4491,6 +4480,7 @@ window.__onRenewFailed = function(){
   try{
     jlog('WARN', 'Renew', '原生续期失败');
     setChip('off');
+    showRefreshTip('自动登录失败，点右上角「点击登录」进入登录页');
   }catch(e){}
 };
 window.plainNotes = plainNotes;
@@ -4554,65 +4544,13 @@ window.parseSamples = parseSamples;
 window.normAct = normAct;
 window.P = {
   /**
-   * 登录入口：先尝试纯后台静默登录（不打扰用户），
-   * 失败（需要验证码/密码）才打开可见的登录页。
+   * 手动登录入口：直接打开内置登录页。
+   * 自动续期由原生层在启动/取数 401 时各自尝试一次；
+   * 失败后不再自动重试，由这里让用户自己进登录页操作。
    */
   login: function(){
-    if(!has()){ try{ window.TricyBridge.login(); }catch(e){} return; }
-    // 已有续期在跑 → 等它结果，不重复发起（日志里曾出现排队后误弹页面）
-    var busy = false;
-    try{ busy = !!(window.TricyBridge.sessionBusy && window.TricyBridge.sessionBusy()); }catch(e){}
-    if(busy){
-      toast2('正在自动登录中，请稍候…');
-      setTimeout(function(){ P.login(); }, 3000);
-      return;
-    }
-    toast2('正在后台登录…');
-    var id = 'b' + (++asyncSeq);
-    var p = new Promise(function(resolve){
-      asyncWaiters[id] = { resolve: resolve, reject: function(){ resolve(null); } };
-      try{ window.TricyBridge.backgroundLogin(id); }
-      catch(e){ delete asyncWaiters[id]; resolve(null); }
-      setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 90000);
-    });
-    p.then(function(r){
-      if(r && r.ok){
-        toast2(r.reused ? '登录态仍有效' : '已自动登录');
-        reloadAll(true);
-        setTimeout(renderMe, 800);
-        return;
-      }
-      // 后台失败：先再重试一次（填表偶发失败很常见），仍失败才开界面。
-      // 之前的逻辑是一次失败就弹页面，用户会看到网页莫名其妙跳出来。
-      if(!P._loginRetry){
-        P._loginRetry = true;
-        toast2('正在重试后台登录…');
-        setTimeout(function(){
-          P._loginRetry = false;
-          var id2 = 'b' + (++asyncSeq);
-          var p2 = new Promise(function(resolve){
-            asyncWaiters[id2] = { resolve: resolve, reject: function(){ resolve(null); } };
-            try{ window.TricyBridge.backgroundLogin(id2); }
-            catch(e){ delete asyncWaiters[id2]; resolve(null); }
-            setTimeout(function(){ if(asyncWaiters[id2]){ delete asyncWaiters[id2]; resolve(null); } }, 90000);
-          });
-          p2.then(function(r2){
-            if(r2 && r2.ok){
-              toast2('已自动登录');
-              reloadAll(true);
-              setTimeout(renderMe, 800);
-            } else {
-              // 二次仍失败 → 才让用户手动
-              toast2('自动登录未成功，请手动完成');
-              try{ window.TricyBridge.login(); }catch(e){}
-            }
-          });
-        }, 1500);
-      } else {
-        toast2('自动登录未成功，请手动完成');
-        try{ window.TricyBridge.login(); }catch(e){}
-      }
-    });
+    if(!has()) return;
+    try{ window.TricyBridge.login(); }catch(e){}
   },
   logout: function(){
     try{ if(has() && window.TricyBridge.sessionClear) window.TricyBridge.sessionClear(); }catch(e){}
@@ -4925,30 +4863,6 @@ window.P = {
     if(ckDiag) txt = '=== Cookie 域诊断 ===\n' + ckDiag + '\n=== 页面存储快照 ===\n' + txt;
     showTextViewer('登录诊断', txt);
   },
-  /** 续期登录态（异步：原生用 Cookie 静默换新 token） */
-  renewSession: function(){
-    if(!has()){ toast2('不在 App 内'); return; }
-    toast2('正在续期…');
-    var id = 'r' + (++asyncSeq);
-    var p = new Promise(function(resolve){
-      asyncWaiters[id] = { resolve: resolve, reject: function(){ resolve(null); } };
-      try{ window.TricyBridge.sessionRenew(id); }
-      catch(e){ delete asyncWaiters[id]; resolve(null); }
-      setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 20000);
-    });
-    p.then(function(r){
-      if(r && r.ok){
-        toast2('登录态已续期');
-        renderMe();
-        reloadAll(true);
-      } else {
-        toast2('续期失败，需要重新登录一次');
-        openConfirm('续期失败',
-          '登录票据可能已失效（例如改过密码、或太久没打开）。\n需要重新登录一次来重新固化。',
-          '去登录', function(){ try{ window.TricyBridge.login(); }catch(e){} });
-      }
-    });
-  },
   clearCred: function(){
     openConfirm('清除保存的密码',
       '会删除本机保存的华为账号密码，下次需要手动登录。已获取的运动健康数据不会删除。',
@@ -5181,7 +5095,7 @@ function boot(){
   } else {
     setChip('off');
     $('#homeBody').innerHTML = '<div class="section"><div class="notice"><b>先登录华为账号</b><br>App 会打开华为官方登录页（health.cloud.huawei.com），你完成登录后它自动拿回访问令牌。所有数据与令牌只存本机，不经过任何第三方服务器。</div>'+
-      (has() ? '<button class="btn wide" onclick="P.login()">登录华为账号</button>'
+      (has() ? '<div class="muted center">点右上角「点击登录」打开登录页</div>'
               : '<div class="notice warn">当前不在 App 环境，无法调用原生登录与取数。</div>') +
       '<div class="muted center" style="margin-top:14px">需要华为运动健康云上已有数据（戴表并同步）</div></div>';
   }

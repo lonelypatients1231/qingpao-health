@@ -311,7 +311,7 @@ function runTests(){
       ok(/hasUsable/.test(cred), '可判断是否有可用凭据');
 
       const login = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/LoginActivity.java'),'utf8');
-      ok(/autoFillAndSubmit/.test(login), '有自动填表');
+      ok(/prefillCredentials/.test(login), '有预填账号密码');
       ok(/looksLikeLoginPage/.test(login), '登录页判定');
       ok(/askRemember/.test(login), '登录成功后询问是否记住');
       ok(/readLoginForm/.test(login), '从表单读回账号密码');
@@ -408,9 +408,8 @@ function runTests(){
       ok(/SessionStore\.saveCookies/.test(loginSrc2), '登录成功固化 Cookie');
       ok(/SessionStore\.saveRefreshToken/.test(loginSrc2), '登录成功保存长效票据');
 
-      ok(/renewSession: function/.test(src), '界面有续期按钮');
       ok(/免登录/.test(src), '显示固化的登录态');
-      ok(/r && r\.renewed/.test(src), '续期后自动重试');
+      ok(!/renewSession: function/.test(src), '不再有单独的「续期登录态」入口');
       ok(/sessionClear/.test(src), '退出时清会话');
 
       console.log('--- 4m) 网页端登录态探测（refresh_token 未必存在）---');
@@ -443,12 +442,10 @@ function runTests(){
 
       const lg3 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/LoginActivity.java'),'utf8');
       ok(/SessionStore\.restoreCookies\(this\)/.test(lg3), '加载页面前先注入 Cookie');
-      ok(/autoLoginMode/.test(lg3), '有「免密自动登录」模式');
-      ok(/信任设备/.test(lg3), '注释说明信任设备机制');
-      ok(/autoClicks > 12/.test(lg3), '自动点击有次数上限');
-      ok(/cand\.sort/.test(lg3), '按按钮大小挑主按钮（更可靠）');
-      ok(/信任\|同意\|继续\|确认/.test(lg3), '覆盖「信任设备」类按钮');
-      ok(/attempts % 2 == 1/.test(lg3), '轮询中持续尝试点击');
+      ok(!/autoLoginMode/.test(lg3), '登录页不再自动点登录（只预填）');
+      ok(/只看登录页 URL|looksLikeLoginPage\(url\)/.test(lg3), '只在登录页预填表单');
+      ok(/只预填|不自动提交/.test(lg3), '注释说明只预填不提交');
+      ok(!/autoClicks/.test(lg3), '没有自动点击次数逻辑');
 
       // 顺序：注入 Cookie 在 loadUrl 之前
       const injIdx = lg3.indexOf('SessionStore.restoreCookies(this)');
@@ -474,7 +471,9 @@ function runTests(){
       ok(/\.rowend \{ flex-wrap: wrap; \}/.test(css4), 'rowend 允许换行（防竖排）');
       ok(/\.act-row \.btn[\s\S]{0,200}white-space: nowrap/.test(css4), '按钮文字不换行');
 
-      ok(/act-row/.test(src), '账号区用主操作行');
+      var idxHtml = fs.readFileSync(path.join(W,'index.html'),'utf8');
+      ok((src + idxHtml).match(/onclick="P\.login\(\)"/g).length === 1,
+         '界面只保留一个登录入口（顶栏按钮）');
       ok(/act-list/.test(src), '次要用列表');
       ok(/act-item/.test(src), '列表项结构');
       ok(/退出登录/.test(src), '危险操作文案');
@@ -553,7 +552,8 @@ function runTests(){
       ok(!/latch\.await\(6/.test(main4), '移除了会死锁的同步等待');
       ok(/setDomStorageEnabled\(true\)/.test(main4), '探测页开启 sessionStorage');
       ok(/隐藏.*WebView|probe/.test(main4), '用独立 WebView 探测，不干扰主页面');
-      ok(/postDelayed.*60000|60000\)/.test(main4), '有超时保护（60s）');
+      ok(/RENEW_TIMEOUT_MS/.test(main4) && /25000L/.test(main4), '有 25s 总超时保护');
+      ok(/renewHandler\.removeCallbacks\(renewTimeout\)/.test(main4), '续期结束会取消超时定时器');
 
       console.log('--- 4t) 导出目录直接在 Download ---');
       const main5 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
@@ -586,7 +586,7 @@ function runTests(){
       const lg5 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/LoginActivity.java'),'utf8');
       ok(/waitFormThenFill/.test(lg5), '等表单渲染出来再自动填');
       ok(/attempt >= 16/.test(lg5), '最多约 8 秒');
-      ok(/表单已出现，开始自动填表/.test(lg5), '有日志');
+      ok(/表单已出现，预填账号密码（不自动提交）/.test(lg5), '有日志');
 
       console.log('--- 4v) CASTGC 多路径采集（修 SSO 未保存）---');
       const ss4 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/SessionStore.java'),'utf8');
@@ -626,7 +626,7 @@ function runTests(){
       ok(/JS 回调未返回|JS 引擎不完整/.test(m7), '注释说明根因');
 
       console.log('--- 4y) 续期失败必须明确记录 ---');
-      ok(/60s 内没拿到 token/.test(m7), '超时原因明确');
+      ok(/RENEW_TIMEOUT_MS \/ 1000/.test(m7) && /秒内没拿到 token|s 内没拿到 token/.test(m7), '超时原因明确');
       ok(/可能探测页未被华为认可/.test(m7), '给出可能原因');
 
       console.log('--- 4z) 续期必须点登录按钮（核心修复）---');
@@ -636,9 +636,10 @@ function runTests(){
       ok(/必须点一下「登录」才会走 CAS/.test(m8) || /触发 CAS 静默授权/.test(m8),
          '注释说明为什么必须点');
       ok(/cands\[0\]\.click\(\)/.test(m8), '实际执行 click');
-      ok(/round > 12/.test(m8), '最多重试 12 轮');
+      ok(/round > MAX_RENEW_ROUNDS/.test(m8), '续期推进轮次有上限');
+      ok(/MAX_RENEW_ROUNDS = 5/.test(m8), '最多 5 轮（约 8 秒）');
       ok(/拿到 token len=/.test(m8), '有拿到 token 的日志');
-      ok(/60000/.test(m8), '总超时 60s（够 CAS 跳转 + 填表）');
+      ok(/RENEW_TIMEOUT_MS = 25000L/.test(m8), '总超时 25s');
       // castgc 误报已移除
       ok(!/castgc:ck\.indexOf/.test(m8), '移除不可靠的 castgc 判断');
       ok(/HttpOnly/.test(src) || /HttpOnly/.test(m8), '说明 HttpOnly 读不到');
@@ -649,14 +650,15 @@ function runTests(){
       const upd2 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/Updater.java'),'utf8');
       console.log('--- 5k) 自动登录成功率提升 ---');
       const m13 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
-      ok(/现有 token 有效性/.test(m13), '登录前先验证 token');
-      ok(/reused/.test(m13), '有效则复用不跑浏览器');
-      ok(/real\.length|Api\.overview\(cur/.test(m13), '用真实请求验证');
+      ok(/autoRenew\("启动"\)/.test(m13), '启动时自动续期一次');
+      ok(/AUTO_RENEW_COOLDOWN_MS/.test(m13), '自动续期有冷却');
+      ok(/autoRenewFailed/.test(m13), '自动续期失败后锁定');
+      ok(/if \(autoRenewFailed\)/.test(m13), '失败后不再自动重试');
       ok(/__onRenewed/.test(m13), '续期成功通知前端');
       ok(/__onRenewFailed/.test(m13), '续期失败通知前端');
       ok(/window\.__onRenewed = function/.test(src), '前端有续期回调');
       ok(/原生续期成功，前端刷新/.test(src), '回调会刷新数据');
-      ok(/登录态仍有效/.test(src), '复用时提示不同');
+      ok(/自动登录失败/.test(src), '失败后提示用户点登录');
 
       console.log('--- 5j) 安装包放私有目录 + 自动清理 ---');
       ok(/getExternalFilesDir/.test(upd2), '下载到 app 私有外部目录');
@@ -698,15 +700,11 @@ function runTests(){
       ok(/keyCode:13/.test(m12), '兜底 Enter 键');
       ok(/getOwnPropertyDescriptor\(proto,'value'\)/.test(m12), '用原生 setter 绕过框架拦截');
       ok(/filled_no_action/.test(m12), '多路都失败时明确返回');
-      // 不直接弹页面
-      ok(/_loginRetry/.test(src), '后台失败先重试');
-      ok(/正在重试后台登录/.test(src), '有重试提示');
-      ok(/自动登录未成功，请手动完成/.test(src), '二次失败才提示手动');
-      ok(/sessionBusy/.test(m12), '桥接暴露忙碌状态');
-      ok(/正在自动登录中，请稍候/.test(src), '忙碌时等待而非重复发起');
-      // 前台互斥
-      ok(/private boolean advancing/.test(lg9), 'advanceLogin 有互斥标志');
-      ok(/if \(advancing\) return/.test(lg9), '已有链在跑不启新链');
+      // 不再有前台反复自动尝试
+      ok(!/_loginRetry/.test(src), '前端不再自动重试后台登录');
+      ok(!/sessionBusy/.test(m12), '桥接不再暴露后台登录忙碌状态');
+      ok(/只做一件事：把已保存的账号密码填进去，不自动提交/.test(lg9), '登录页只预填不提交');
+      ok(!/private boolean advancing/.test(lg9), '去掉重复推进链的自动登录逻辑');
 
       console.log('--- 5g) 更新检测 ---');
       const m11 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
@@ -739,20 +737,19 @@ function runTests(){
       ok(/已有续期在进行，加入等待队列/.test(m10), '并发时排队而非新开');
       ok(/if \(!renewing\) \{/.test(m10), 'finishRenew 幂等');
       ok(/重复的 finishRenew 已忽略/.test(m10), '重复调用有日志');
-      ok(/backgroundLogin/.test(m10), '有纯后台登录桥接');
-      ok(/后台登录成功/.test(m10), '成功有日志');
-      ok(/需要人工验证/.test(m10), '失败标明需人工');
-      ok(/backgroundLogin\(id\)/.test(src), '前端调用后台登录');
-      ok(/正在后台登录/.test(src), '有后台登录提示');
+      ok(!/backgroundLogin/.test(m10), '去掉旧的后台登录桥接');
+      ok(/自动续期开始（/.test(m10), '自动续期有开始日志');
+      ok(/自动续期失败，等用户手动登录/.test(m10), '失败后交给用户');
+      ok(!/backgroundLogin\(id\)/.test(src), '前端不再调用后台登录');
       ok((src.match(/login: function/g)||[]).length === 1, 'login 只有一个定义（无覆盖）');
-      ok(/自动登录未成功，请手动完成/.test(src), '失败才开界面');
+      ok(/try\{ window\.TricyBridge\.login\(\); \}catch\(e\)\{\}/.test(src), 'login 直接打开登录页');
 
       console.log('--- 5e) 全部注入 JS 语法必须正确（防回归）---');
       const jsFiles = [
         ['src/com/tricy/health/MainActivity.java','private void stepProbe','stepProbe'],
         ['src/com/tricy/health/MainActivity.java','private void fillProbeForm','fillProbeForm'],
-        ['src/com/tricy/health/LoginActivity.java','private void advanceLogin','advanceLogin'],
-        ['src/com/tricy/health/LoginActivity.java','private void autoFillAndSubmit','autoFillAndSubmit'],
+        ['src/com/tricy/health/LoginActivity.java','private void waitFormThenFill','waitFormThenFill'],
+        ['src/com/tricy/health/LoginActivity.java','private void prefillCredentials','prefillCredentials'],
       ];
       jsFiles.forEach(([f, marker, name])=>{
         const src6 = fs.readFileSync(path.join(__dirname,f),'utf8');
@@ -806,10 +803,10 @@ function runTests(){
       console.log('--- 5c) 线程安全 + iframe 表单 ---');
       const m9 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
       const lg8 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/LoginActivity.java'),'utf8');
-      ok(/runOnUiThread/.test(m9), 'sessionRenew 切主线程');
-      ok(/myLooper\(\) != android\.os\.Looper\.getMainLooper/.test(m9), 'renewTokenAsync 自检线程');
+      ok(/runOnUiThread/.test(m9), 'login 桥接切主线程');
+      ok(/myLooper\(\) != android\.os\.Looper\.getMainLooper/.test(m9), '自动续期自检线程');
       ok(/Calling methods on another thread/.test(m9), '注释记录该异常');
-      ok(/doRenew/.test(m9), '抽出主线程方法');
+      ok(/autoRenew\(/.test(m9), '抽出自定义自动续期方法');
       // iframe
       ok(/contentDocument/.test(m9), '探测页支持 iframe');
       ok(/contentDocument/.test(lg8), '登录页支持 iframe');
@@ -818,14 +815,12 @@ function runTests(){
 
       console.log('--- 5b) 登录页自动填表不再只触发一次 ---');
       const lg7 = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/LoginActivity.java'),'utf8');
-      ok(/fillAttempts/.test(lg7), '填表尝试计数');
-      ok(/advanceLogin/.test(lg7), '有推进登录流程');
-      ok(/每次页面加载都尝试一次/.test(lg7), '注释说明修复点');
-      ok(/if\(ac&&pw\)return 'form'/.test(lg7), '识别表单');
-      ok(/cand\[0\]\.click\(\)/.test(lg7), '能点登录按钮');
-      ok(/需要短信验证码，请输入/.test(lg7), '验证码提示用户');
+      ok(/fillAttempts/.test(lg7), '预填尝试计数');
+      ok(!/advanceLogin/.test(lg7), '不再自动推进登录流程');
+      ok(/表单已出现，预填账号密码（不自动提交）/.test(lg7), '表单出现后只预填');
+      ok(!/cand\[0\]\.click\(\)/.test(lg7), '不再自动点登录按钮');
+      ok(/return 'filled'/.test(lg7), '预填完成明确返回');
       ok(/fillAttempts < 8/.test(lg7), '最多 8 次页面级尝试');
-      ok(/attempt >= 12/.test(lg7), '单次推进最多 12 步');
 
       console.log('--- 5a) 续期必须处理账号密码表单 ---');
       ok(/stepProbe/.test(m8), '有页面状态识别');
