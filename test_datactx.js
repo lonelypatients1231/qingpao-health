@@ -152,6 +152,20 @@ window.TricyBridge={platform:()=>'android',getToken:()=>'tok_abcdefghijklmnopqrs
   ok(sent && /今天运动了哪些|你问的「今天」/.test(sent.content), '提示里有今天的数据段');
   ok(sent && /跑步/.test(sent.content), '提示里有跑步记录');
 
+  console.log('--- 重试精简上下文不能丢运动数据 ---');
+  const slim = window.slimMessages([{role:'system',content:sent.content},{role:'user',content:'上次跑步是什么时候'}]);
+  const slimSys = slim[0].content;
+  ok(/最近 7 天运动记录/.test(slimSys), '精简上下文带最近 7 天运动');
+  ok(/跑步/.test(slimSys) && /9\.0 公里|9 公里/.test(slimSys), '精简上下文有 3 天前那次 9 公里跑步');
+  ok(/步\s*行|步行/.test(slimSys), '精简上下文有待步行记录');
+  // 21 天前（窗口外）的 8 公里记录也应该以「最近一次」形式给出
+  ok(/最近一次运动/.test(slimSys), '精简上下文带最近一次运动');
+  // 提问「上次跑步」时应给出跑步类型最近一次
+  const ctxRun = window.buildDataContext('我上次跑步是什么时候');
+  ok(/最近一次运动/.test(ctxRun), '上下文带最近一次运动');
+  ok(/最近一次跑步/.test(ctxRun), '提问跑步时给出最近一次跑步');
+  ok(/9\.0 公里|9 公里/.test(ctxRun), '最近一次跑步是 3 天前的 9 公里');
+
   console.log(fails?('\n✗ '+fails+' 失败'):'\n✓ 全部通过');
   process.exit(fails?1:0);
 })();

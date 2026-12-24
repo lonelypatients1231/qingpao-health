@@ -3098,14 +3098,11 @@ function renderMe(){
 
   h.push('<h2>天气与定位</h2><div class="card">');
   var c0 = cityName();
-  var geo = null;
-  try{ geo = JSON.parse(gs('geo','') || 'null'); }catch(e){}
-  h.push('<div class="kv"><span class="k">定位</span><span class="v">' +
-    (geo && geo.lat ? ('已定位 · 精度 ' + Math.round(geo.acc || 0) + 'm') : '未定位') + '</span></div>');
-  h.push('<div class="kv"><span class="k">当前天气</span><span class="v">' +
-    (WEATHER && WEATHER.ok
-      ? (Math.round(WEATHER.temp) + '℃ ' + esc(WEATHER.text) + ' · ' + esc(WEATHER.city))
-      : '—') + '</span></div>');
+  h.push('<div class="kv"><span class="k">定位</span><span class="v" id="geoVal">' +
+    esc(geoText()) + '</span></div>');
+  h.push('<div class="kv"><span class="k">当前天气</span><span class="v" id="wxVal">' +
+    (WEATHER && WEATHER.ok ? esc(weatherLine()) : '—') + '</span></div>');
+  h.push('<div class="help" style="margin-top:4px">定位和天气每 30 分钟自动刷新；回到 App 或点「重新定位并取天气」会立即刷新。</div>');
   h.push('<div class="rowend" style="margin-top:10px">' +
     '<button class="btn ghost sm" onclick="P.relocate()">重新定位并取天气</button></div>');
   h.push('<div class="form-row" style="margin-top:12px"><label>手动指定城市（备用）</label>' +
@@ -3197,9 +3194,18 @@ function aiCfg(){
 }
 
 /* ---------------- 天气 ----------------
- * 用 open-meteo（免密钥）。当天结果缓存 1 小时，避免每次提问都请求。
+ * 用 open-meteo / wttr（免密钥）。
+ * 天气与定位都只缓存 30 分钟：回到前台、打开首页、定时刷新、重新定位
+ * 都会按新鲜度自动重新获取，而不是一直用旧坐标。
  */
 var WEATHER = null;
+var WEATHER_TTL_MS = 30 * 60 * 1000;
+var GEO_TTL_MS = 30 * 60 * 1000;
+var GEO_DENIED_SKIP_MS = 24 * 3600 * 1000;
+var WEATHER_LOADING = null;
+var WEATHER_FAIL_AT = 0;
+var WEATHER_FAIL_SKIP_MS = 5 * 60 * 1000;
+var LOCATING = null;
 
 function cityName(){ return (gs('city','') || '').trim(); }
 
@@ -3208,31 +3214,94 @@ function weatherCacheKey(){
   return 'wx_' + d.getFullYear() + pad(d.getMonth()+1) + pad(d.getDate()) + pad(d.getHours());
 }
 
-/** 取坐标：优先用缓存（30 天内），否则请求系统定位 */
-function getCoords(force){
-  var raw = gs('geo','');
-  if(!force && raw){
-    try{
-      var o = JSON.parse(raw);
-      if(o && o.lat && o.lon && (Date.now() - (o.at||0)) < 30*86400e3) return Promise.resolve(o);
-    }catch(e){}
+function savedGeo(){
+  try{ return JSON.parse(gs('geo','') || 'null'); }catch(e){ return null; }
+}
+
+function geoText(){
+  var g = savedGeo();
+  if(!g || !g.lat) return '未定位';
+  return '已定位 · 精度 ' + Math.round(g.acc || 0) + 'm' +
+    (g.at ? (' · ' + hm(new Date(g.at)) + ' 更新') : '');
+}
+
+function renderGeoInfo(){
+  var el = document.getElementById('geoVal');
+  if(el) el.textContent = geoText();
+}
+
+function weatherLine(){
+  if(!WEATHER || !WEATHER.ok) return '—';
+  return Math.round(WEATHER.temp) + '℃ ' + (WEATHER.text || '') +
+    (WEATHER.city ? (' · ' + WEATHER.city) : '');
+}
+
+function renderWeatherValue(){
+  var el = document.getElementById('wxVal');
+  if(el) el.textContent = weatherLine();
+}
+
+/** 天气/坐标是否还在有效期内 */
+function weatherFresh(){
+  if(!WEATHER || !WEATHER.ok) return false;
+  var wt = Number(WEATHER.at) || 0;
+  if(!wt || (Date.now() - wt) >= WEATHER_TTL_MS) return false;
+  var g = savedGeo();
+  if(g && g.lat){
+    // 有定位时：坐标过期也要刷新（换了城市不能继续用旧坐标）
+    if(!g.at || (Date.now() - g.at) >= GEO_TTL_MS) return false;
+    return true;
   }
-  if(!has()) return Promise.resolve(null);
+  // 没有定位（手动城市兜底）时只看天气本身是否过期
+  return true;
+}
+
+/** 取坐标：优先用 30 分钟内的定位；过期会请求系统重新定位 */
+function getCoords(force){
+  var saved = savedGeo();
+  if(!force && saved && saved.lat && saved.lon &&
+     (Date.now() - (saved.at || 0)) < GEO_TTL_MS){
+    return Promise.resolve(saved);
+  }
+  if(!has()) return Promise.resolve(saved && saved.lat ? saved : null);
+  // 自动刷新时用户拒绝过定位 → 24 小时内不再反复弹权限框；手动「重新定位」仍会请求
+  if(!force){
+    var denied = Number(gs('geoDeniedAt','0')) || 0;
+    if(denied && (Date.now() - denied) < GEO_DENIED_SKIP_MS){
+      return Promise.resolve(saved && saved.lat ? saved : null);
+    }
+  }
+  if(LOCATING) return LOCATING;
   var id = 'g' + (++asyncSeq);
-  return new Promise(function(resolve){
+  LOCATING = new Promise(function(resolve){
     asyncWaiters[id] = {
       resolve: function(r){
+        LOCATING = null;
         if(r && r.ok && r.lat){
           ss('geo', JSON.stringify({ lat: r.lat, lon: r.lon, acc: r.acc, at: Date.now() }));
-          resolve(r);
-        } else resolve(null);
+          ss('geoDeniedAt','');
+          renderGeoInfo();
+          resolve(savedGeo());
+        } else {
+          var em = String((r && r.error) || '');
+          if(/权限|denied|permission/i.test(em)) ss('geoDeniedAt', String(Date.now()));
+          // 定位失败：退回上次坐标，至少还能显示大致天气
+          resolve(saved && saved.lat ? saved : null);
+        }
       },
-      reject: function(){ resolve(null); }
+      reject: function(){
+        LOCATING = null;
+        resolve(saved && saved.lat ? saved : null);
+      }
     };
-    try{ window.TricyBridge.locateAsync(id); }
-    catch(e){ delete asyncWaiters[id]; resolve(null); }
-    setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 30000);
+    try{
+      // 优先用强制刷新接口，绕开原生 30 分钟最近位置缓存
+      if(window.TricyBridge.locateFreshAsync) window.TricyBridge.locateFreshAsync(id);
+      else window.TricyBridge.locateAsync(id);
+    }catch(e){ delete asyncWaiters[id]; LOCATING=null; resolve(saved && saved.lat ? saved : null); }
+    setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; LOCATING=null; resolve(saved && saved.lat ? saved : null); } }, 30000);
   });
+  return LOCATING;
 }
 
 /** 按坐标请求天气 */
@@ -3249,48 +3318,86 @@ function fetchWeatherByCoord(lat, lon){
   });
 }
 
-/** 取当天天气：自动定位 → 按坐标查；定位失败退回手动城市 */
-function loadWeather(force){
-  if(!force && WEATHER && WEATHER._day === weatherCacheKey()) return Promise.resolve(WEATHER);
+/** 按手动城市请求天气 */
+function fetchWeatherByCity(city){
+  var id = 'w' + (++asyncSeq);
+  return new Promise(function(resolve){
+    asyncWaiters[id] = {
+      resolve: function(r){ resolve(r && r.ok ? r : null); },
+      reject: function(){ resolve(null); }
+    };
+    try{ window.TricyBridge.weatherAsync(city, id); }
+    catch(e){ delete asyncWaiters[id]; resolve(null); }
+    setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 20000);
+  });
+}
 
-  var cached = gs(weatherCacheKey(), '');
-  if(!force && cached){
-    try{
-      var o = JSON.parse(cached);
-      if(o && o.ok){ o._day = weatherCacheKey(); WEATHER = o; return Promise.resolve(o); }
-    }catch(e){}
+function saveWeather(r){
+  r._day = weatherCacheKey();
+  WEATHER = r;
+  try{ ss(weatherCacheKey(), JSON.stringify(r)); ss('wx_last', JSON.stringify(r)); }catch(e){}
+  renderWeatherChip();
+  renderGeoInfo();
+}
+
+/** 取天气：自动定位 → 按坐标查；定位失败退回手动城市。force=true 时强制刷新定位和天气。 */
+function loadWeather(force){
+  if(!force && weatherFresh()) return Promise.resolve(WEATHER);
+  // 天气源失败后 5 分钟内不自动重试，避免每分钟请求一次
+  if(!force && WEATHER_FAIL_AT && (Date.now() - WEATHER_FAIL_AT) < WEATHER_FAIL_SKIP_MS){
+    return Promise.resolve(WEATHER);
+  }
+
+  if(!force){
+    var cachedTxt = gs('wx_last','') || gs(weatherCacheKey(),'');
+    if(cachedTxt){
+      try{
+        var o = JSON.parse(cachedTxt);
+        if(o && o.ok && o.at && (Date.now() - o.at) < WEATHER_TTL_MS){
+          // 还要确认坐标没过期；否则继续往下走重新定位
+          var g0 = savedGeo();
+          var gOk = !g0 || !g0.lat || (Date.now() - (g0.at||0)) < GEO_TTL_MS;
+          if(gOk){ WEATHER = o; WEATHER._day = weatherCacheKey(); renderWeatherChip(); renderGeoInfo(); return Promise.resolve(o); }
+        }
+      }catch(e){}
+    }
   }
   if(!has()) return Promise.resolve(null);
+  if(WEATHER_LOADING) return WEATHER_LOADING;
 
-  return getCoords(force).then(function(g){
+  WEATHER_LOADING = getCoords(force).then(function(g){
     if(g && g.lat != null){
       return fetchWeatherByCoord(g.lat, g.lon).then(function(w){
-        if(w){ w.city = w.city || '当前位置'; }
-        return w;
+        if(w){ w.city = w.city || '当前位置'; return w; }
+        return null;
       });
     }
+    return null;
+  }).then(function(w){
+    if(w) return w;
     // 没有定位权限/定位失败 → 手动城市兜底
     var city = cityName();
     if(!city) return null;
-    return new Promise(function(resolve){
-      var id = 'w' + (++asyncSeq);
-      asyncWaiters[id] = {
-        resolve: function(r){ resolve(r && r.ok ? r : null); },
-        reject: function(){ resolve(null); }
-      };
-      try{ window.TricyBridge.weatherAsync(city, id); }
-      catch(e){ delete asyncWaiters[id]; resolve(null); }
-      setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 20000);
-    });
+    return fetchWeatherByCity(city);
   }).then(function(r){
     if(r && r.ok){
       r._day = weatherCacheKey();
       WEATHER = r;
-      ss(weatherCacheKey(), JSON.stringify(r));
+      try{ ss(weatherCacheKey(), JSON.stringify(r)); ss('wx_last', JSON.stringify(r)); }catch(e){}
       renderWeatherChip();
+      renderGeoInfo();
+      WEATHER_FAIL_AT = 0;
+    } else {
+      WEATHER_FAIL_AT = Date.now();
     }
+    WEATHER_LOADING = null;
     return r;
+  }).catch(function(){
+    WEATHER_FAIL_AT = Date.now();
+    WEATHER_LOADING = null;
+    return null;
   });
+  return WEATHER_LOADING;
 }
 
 /** 首页顶部的天气小条 */
@@ -3305,6 +3412,7 @@ function renderWeatherChip(){
     '<span class="wx-t">' + Math.round(w.temp) + '°</span>' +
     '<span class="wx-s">' + esc(w.city) + ' · ' + esc(w.text) + '</span>' +
     '</div>';
+  renderWeatherValue();
 }
 
 /** 给 AI 的天气摘要 */
@@ -3593,6 +3701,30 @@ function buildDataContext(q){
       if(l) lines.push('  · ' + l);
     });
   }
+  // 用户常问「上次跑步是什么时候」；即使那条记录不在 7 天窗口里，
+  // 也要把最近一次运动（以及按运动类型追问时对应类型最近一次）给模型。
+  if(acts.length){
+    var lu = actLineOf(acts[0]);
+    if(lu) lines.push('最近一次运动（不限 ' + WIN_DAYS + ' 天）：' + lu);
+  }
+  var typeAsk = [
+    ['跑步', /跑步|慢跑|晨跑|夜跑|马拉松|跑了/],
+    ['步行', /步行|走路|散步/],
+    ['骑行', /骑行|骑车|单车/],
+    ['力量训练', /力量|撸铁|练腿|深蹲/],
+    ['游泳', /游泳/]
+  ];
+  var qs = String(q || '');
+  typeAsk.forEach(function(tp){
+    if(!tp[1].test(qs)) return;
+    for(var i=0;i<acts.length;i++){
+      if(actNameOf(acts[i]).indexOf(tp[0]) >= 0){
+        var lt = actLineOf(acts[i]);
+        if(lt) lines.push('最近一次' + tp[0] + '（你问的类型）：' + lt);
+        break;
+      }
+    }
+  });
 
   // 问题里点了具体时间范围 → 再单列一段
   var rg = rangeFromQuestion(q);
@@ -3852,6 +3984,33 @@ function slimMessages(msgs){
     if(m && m.rhr != null) bits.push('静息心率 ' + Math.round(m.rhr));
     if(m && m.hrv != null) bits.push('HRV ' + Math.round(m.hrv));
     if(bits.length) sys += ' 当前数据：' + bits.join('，') + '。';
+
+    // 精简重试只去掉知识库长文，**不能把真实运动记录丢掉**。
+    // 之前这里只保留了睡眠分/准备度/心率/HRV，模型因此在重试后
+    // 说「不知道上次跑步日期」，看起来就是获取不到运动数据。
+    var acts = (DATA.acts || []).slice().sort(function(a,b){
+      var na = normAct(a), nb = normAct(b);
+      return (nb.start ? nb.start.getTime() : 0) - (na.start ? na.start.getTime() : 0);
+    });
+    var cutoff = Date.now() - 7 * 86400e3;
+    var recent = acts.filter(function(a){
+      var n = normAct(a);
+      return n.start && n.start.getTime() >= cutoff;
+    }).slice(0, 8);
+    if(recent.length){
+      sys += '\n最近 7 天运动记录：';
+      recent.forEach(function(a){
+        var l = actLineOf(a);
+        if(l) sys += '\n· ' + l;
+      });
+    }
+    if(acts.length){
+      var l0 = actLineOf(acts[0]);
+      if(l0) sys += '\n最近一次运动（不限 7 天）：' + l0;
+    }
+    var wx = '';
+    try{ wx = weatherDigest(); }catch(e){}
+    if(wx) sys += '\n' + wx;
   }catch(e){}
   out.push({ role:'system', content: sys });
   (msgs || []).filter(function(x){ return x && x.role !== 'system'; })
@@ -4184,6 +4343,8 @@ var AUTO_REFRESH_MS = 20 * 60 * 1000;
 function startAutoRefresh(){
   setInterval(function(){
     if(document.hidden) return;              // 后台不刷，省电
+    // 天气/定位单独按 30 分钟 TTL 自动刷新（不跟随数据刷新的 20 分钟判断）
+    if(!weatherFresh()) loadWeather().then(function(){ renderWeatherChip(); });
     var last = Number(gs('lastRefresh','0')) || 0;
     if(Date.now() - last < AUTO_REFRESH_MS) return;
     if(REFRESHING) return;
@@ -4467,6 +4628,19 @@ window.closeReadiness = closeReadiness;
 window.readinessBreakdown = readinessBreakdown;
 window.readinessAdvice = readinessAdvice;
 window.setVH = setVH;
+
+// 回到前台：按 TTL 自动刷新天气/定位（原生 onResume 调用）
+window.__onResume = function(){
+  try{
+    if(!has() || document.hidden) return;
+    loadWeather().then(function(){ renderWeatherChip(); });
+  }catch(e){}
+};
+try{
+  document.addEventListener('visibilitychange', function(){
+    if(!document.hidden && window.__onResume) window.__onResume();
+  });
+}catch(e){}
 
 // 原生续期成功后通知前端刷新（否则页面会一直停在「登录已失效」）
 window.__onRenewed = function(){
@@ -4875,6 +5049,7 @@ window.P = {
   },
   relocate: function(){
     ss('geo','');
+    ss('geoDeniedAt','');
     WEATHER = null;
     toast2('正在定位…');
     loadWeather(true).then(function(w){
@@ -5055,6 +5230,8 @@ function boot(){
   bindPullRefresh();
   bindViewport();
   startAutoRefresh();
+  // 启动即尝试恢复/刷新天气；没有数据或未登录时也能显示天气条
+  if(has()) loadWeather().then(renderWeatherChip);
   // 登录成功的回调（LoginActivity → MainActivity）
   window.__onLogin = function(ok){
   if(ok){

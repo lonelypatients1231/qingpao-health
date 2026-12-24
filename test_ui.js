@@ -254,6 +254,23 @@ function runTests(){
       ok(/fetchByCoords/.test(javaWx2), 'Weather 支持坐标');
       ok(/nearest_area/.test(javaWx2), '坐标时反查地名');
 
+      console.log('--- 4h2c2) 定位/天气自动刷新（本次修复）---');
+      const mainAuto = fs.readFileSync(path.join(__dirname,'src/com/tricy/health/MainActivity.java'),'utf8');
+      ok(/locateFreshAsync/.test(mainAuto), '原生有强制刷新定位接口');
+      ok(/getLocationBlocking\(force\)/.test(mainAuto), '强制刷新时跳过最近位置缓存');
+      ok(/if \(!force && best != null/.test(mainAuto), '缓存判断受 force 控制');
+      ok(/protected void onResume\(\)/.test(mainAuto), '回到前台有回调');
+      ok(/window\.__onResume/.test(mainAuto), '通知前端刷新');
+      ok(/WEATHER_TTL_MS/.test(src), '天气有 30 分钟 TTL');
+      ok(/GEO_TTL_MS/.test(src), '定位有 30 分钟 TTL');
+      ok(/function weatherFresh/.test(src), '有天气新鲜度判断');
+      ok(/weatherFresh\(\)\) loadWeather\(\)/.test(src), '定时器自动刷新天气');
+      ok(/locateFreshAsync\(id\)/.test(src), '前端调用强制刷新定位');
+      ok(/window\.__onResume = function/.test(src), '前端有回前台回调');
+      ok(/visibilitychange/.test(src), '切回前台也会刷新');
+      ok(/geoDeniedAt/.test(src), '拒绝定位后 24 小时内不重复弹');
+      ok(/id="geoVal"/.test(src) && /id="wxVal"/.test(src), '「我的」页可原地更新定位/天气');
+
       console.log('--- 4h2c) 聊天页滚动/键盘 ---');
       const cssChat = fs.readFileSync(path.join(W,'style.css'),'utf8');
       ok(/--vh/.test(cssChat), '用动态视口高度 --vh');

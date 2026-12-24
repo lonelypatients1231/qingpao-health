@@ -145,6 +145,13 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        // 回到前台时通知页面：本机时间/位置可能变了，天气与 AI 数据需要刷新。
+        runJs("window.__onResume && window.__onResume()");
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == 1001 && data != null) {
@@ -995,6 +1002,7 @@ public class MainActivity extends Activity {
 
         /** 待响应的定位请求 id（权限弹窗是异步的） */
         private String pendingLocateId = null;
+        private boolean pendingLocateForce = false;
         private static final int REQ_LOC = 1001;
 
         private boolean hasLocPerm() {
@@ -1011,8 +1019,22 @@ public class MainActivity extends Activity {
          */
         @JavascriptInterface
         public void locateAsync(final String id) {
+            locate(id, false);
+        }
+
+        /**
+         * 强制刷新定位：忽略 30 分钟内的缓存，重新向系统要一次位置。
+         * 用户说「定位不会自动刷新」就是旧实现一直复用最近的旧位置。
+         */
+        @JavascriptInterface
+        public void locateFreshAsync(final String id) {
+            locate(id, true);
+        }
+
+        private void locate(final String id, final boolean force) {
             if (!hasLocPerm()) {
                 pendingLocateId = id;
+                pendingLocateForce = force;
                 runOnUiThread(new Runnable() {
                     public void run() {
                         if (android.os.Build.VERSION.SDK_INT >= 23) {
@@ -1028,15 +1050,15 @@ public class MainActivity extends Activity {
                 });
                 return;
             }
-            doLocate(id);
+            doLocate(id, force);
         }
 
-        private void doLocate(final String id) {
+        private void doLocate(final String id, final boolean force) {
             new Thread(new Runnable() {
                 public void run() {
                     String out;
                     try {
-                        JSONObject r = getLocationBlocking();
+                        JSONObject r = getLocationBlocking(force);
                         out = r.toString();
                     } catch (Exception e) {
                         out = fail("定位失败：" + msg(e), false);
@@ -1049,14 +1071,16 @@ public class MainActivity extends Activity {
         /** 权限结果处理（由 Activity 转调） */
         public void onLocatePermissionResult(boolean granted) {
             String pid = pendingLocateId;
+            boolean pf = pendingLocateForce;
             pendingLocateId = null;
+            pendingLocateForce = false;
             if (pid == null) return;
-            if (granted) doLocate(pid);
+            if (granted) doLocate(pid, pf);
             else deliver(pid, fail("没有定位权限，无法自动获取天气（可在设置里手动选城市）", false));
         }
 
-        /** 取当前位置：先看最近已知位置，没有就单次请求，最多等 12 秒 */
-        private JSONObject getLocationBlocking() throws Exception {
+        /** 取当前位置：force=false 时先看 30 分钟内的已知位置；force=true 直接请求系统刷新 */
+        private JSONObject getLocationBlocking(boolean force) throws Exception {
             android.location.LocationManager lm =
                 (android.location.LocationManager) getSystemService(android.content.Context.LOCATION_SERVICE);
             if (lm == null) throw new Exception("定位服务不可用");
@@ -1072,8 +1096,8 @@ public class MainActivity extends Activity {
                     if (best == null || l.getTime() > best.getTime()) best = l;
                 } catch (Exception ignore) { }
             }
-            // 30 分钟内的已知位置直接用
-            if (best != null && (System.currentTimeMillis() - best.getTime()) < 30 * 60 * 1000L) {
+            // 30 分钟内的已知位置直接用（强制刷新时跳过）
+            if (!force && best != null && (System.currentTimeMillis() - best.getTime()) < 30 * 60 * 1000L) {
                 return locJson(best);
             }
 
