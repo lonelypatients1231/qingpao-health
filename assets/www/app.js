@@ -2982,8 +2982,8 @@ function renderMe(){
     // 登录入口统一为顶栏右上角的「点击登录」按钮，
     // 这里只保留状态展示，避免出现多个重复的登录/续期/重试入口。
     h.push('<div class="help" style="margin-top:4px">' +
-      '需要重新登录时，点右上角「点击登录」进入华为登录页；' +
-      '已记住的账号密码会自动填入，点一下「登录」即可。</div>');
+      '需要重新登录时，点右上角「点击登录」：会先尝试后台自动登录，' +
+      '失败后会提示你打开华为登录页；已记住的账号密码会自动填入，点一下「登录」即可。</div>');
 
     // 次要操作：列表式，避免挤成一排
     h.push('<div class="act-list">');
@@ -3016,7 +3016,7 @@ function renderMe(){
     h.push('<div class="act-danger">' +
       '<button class="btn danger sm" onclick="P.logout()">退出登录</button></div>');
   } else {
-    h.push('<div class="muted" style="margin-bottom:10px">还没登录华为账号。点右上角「点击登录」会打开华为官方登录页，' +
+    h.push('<div class="muted" style="margin-bottom:10px">还没登录华为账号。点右上角「点击登录」会先尝试后台自动登录，失败再打开华为官方登录页，' +
       '已保存的账号密码会自动填入，完成登录后自动拿回访问令牌。所有数据只存本机。</div>');
     // 未登录也可以先录入，登录页会自动填入
     var credSaved = false;
@@ -4469,7 +4469,7 @@ function reloadAll(force){
     } else {
       setChip('off');
       $('#homeBody').innerHTML = '<div class="section"><div class="notice bad"><b>取数失败：</b>'+esc(msg)+
-        '<br><span class="muted">登录过期的话，点右上角「点击登录」重新登录</span></div></div>';
+        '<br><span class="muted">登录过期的话，点右上角「点击登录」：会先自动尝试续期，失败再提示你打开登录页</span></div></div>';
     }
   });
 }
@@ -4811,7 +4811,7 @@ window.__onRenewFailed = function(){
   try{
     jlog('WARN', 'Renew', '原生续期失败');
     setChip('off');
-    showRefreshTip('自动登录失败，点右上角「点击登录」进入登录页');
+    showRefreshTip('自动登录失败，点右上角「点击登录」重试，仍失败可按提示打开登录页');
   }catch(e){}
 };
 window.plainNotes = plainNotes;
@@ -4854,6 +4854,7 @@ try{
   });
 }catch(e){}
 window.clearChat = clearChat;
+window.openLoginPage = openLoginPage;
 window.openAiSheet = openAiSheet;
 window.restoreChat = restoreChat;
 window.persistChat = persistChat;
@@ -4873,16 +4874,78 @@ window.fmtDurSec = fmtDurSec;
 window.fmtMinShort = fmtMinShort;
 window.parseSamples = parseSamples;
 window.normAct = normAct;
+/** 打开华为登录页（原生登录界面：已保存账号密码会预填）。保留为独立入口。 */
+function openLoginPage(){
+  if(!has()) return;
+  try{ window.TricyBridge.login(); }catch(e){}
+}
+
+/**
+ * 点击「点击登录」：先尝试后台自动登录，不打扰用户；
+ * 成功就直接刷新数据；失败 / 需要验证码时，再明确提示并让用户打开登录页。
+ * 注意：后台登录使用原生 backgroundLogin()，打开登录页仍用 login()。
+ */
+function loginFlow(){
+  if(!has()) return;
+  if(typeof window.TricyBridge.backgroundLogin !== 'function'){
+    // 旧版原生 / 测试环境没有后台入口 → 直接打开登录页
+    openLoginPage();
+    return;
+  }
+  if(window.__loginBusy){
+    toast2('正在尝试自动登录，请稍候…');
+    return;
+  }
+  window.__loginBusy = true;
+  toast2('正在尝试后台自动登录…');
+  jlog('INFO', 'Login', '点击登录 → 先试后台自动登录');
+  var id = 'lg' + (++asyncSeq);
+  var p = new Promise(function(resolve){
+    asyncWaiters[id] = {
+      resolve: resolve,
+      reject: function(){ resolve(null); }
+    };
+    try{ window.TricyBridge.backgroundLogin(id); }
+    catch(e){ delete asyncWaiters[id]; resolve(null); }
+    // 先验证 token（取数）+ 静默续期（最长 25 秒），与旧版一样给足 90 秒；
+    // 超时不能谎称成功，按失败处理，让用户决定是否打开登录页。
+    setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; resolve(null); } }, 90000);
+  });
+  p.then(function(r){
+    window.__loginBusy = false;
+    if(r && r.ok){
+      toast2(r.reused ? '登录态仍有效，已刷新' : '已在后台自动登录');
+      jlog('INFO', 'Login', r.reused ? '后台登录：复用有效 token' : '后台登录成功');
+      setChip('loading');
+      reloadAll(true);
+      setTimeout(function(){ try{ renderMe(); }catch(e){} }, 800);
+      return;
+    }
+    // 后台失败：不偷偷弹登录页，先明确告诉用户，再由用户点「打开登录页」
+    jlog('WARN', 'Login', '后台自动登录失败，提示手动登录');
+    setChip('off');
+    showRefreshTip('自动登录未成功，需要验证码或密码才能继续');
+    openConfirm('需要手动登录',
+      '后台自动登录没有成功（可能是登录态已过期，或华为要求验证码 / 密码）。\n\n' +
+      '点「打开登录页」进入华为登录页；已保存的账号密码会自动填好，点一下登录即可。',
+      '打开登录页', function(){ openLoginPage(); });
+  }).catch(function(e){
+    window.__loginBusy = false;
+    jlog('WARN', 'Login', '后台自动登录异常：' + ((e && e.message) || e));
+    setChip('off');
+    openConfirm('需要手动登录', '后台自动登录没有成功，请打开登录页登录。',
+      '打开登录页', function(){ openLoginPage(); });
+  });
+}
+
 window.P = {
   /**
-   * 手动登录入口：直接打开内置登录页。
-   * 自动续期由原生层在启动/取数 401 时各自尝试一次；
-   * 失败后不再自动重试，由这里让用户自己进登录页操作。
+   * 登录入口（顶栏「点击登录」）：先后台自动登录，失败后再引导打开登录页。
+   * 真正打开登录页的接口保留为 P.openLoginPage() / TricyBridge.login()。
    */
-  login: function(){
-    if(!has()) return;
-    try{ window.TricyBridge.login(); }catch(e){}
-  },
+  login: function(){ loginFlow(); },
+  /** 直接打开登录页（不经过后台尝试）；用于提示对话框里的「打开登录页」 */
+  openLoginPage: openLoginPage,
   logout: function(){
     try{ if(has() && window.TricyBridge.sessionClear) window.TricyBridge.sessionClear(); }catch(e){}
     if(has()){ try{ window.TricyBridge.clearToken(); }catch(e){} }
@@ -5429,7 +5492,7 @@ function boot(){
   } else {
     setChip('off');
     $('#homeBody').innerHTML = '<div class="section"><div class="notice"><b>先登录华为账号</b><br>App 会打开华为官方登录页（health.cloud.huawei.com），你完成登录后它自动拿回访问令牌。所有数据与令牌只存本机，不经过任何第三方服务器。</div>'+
-      (has() ? '<div class="muted center">点右上角「点击登录」打开登录页</div>'
+      (has() ? '<div class="muted center">点右上角「点击登录」：先自动登录，失败再打开登录页</div>'
               : '<div class="notice warn">当前不在 App 环境，无法调用原生登录与取数。</div>') +
       '<div class="muted center" style="margin-top:14px">需要华为运动健康云上已有数据（戴表并同步）</div></div>';
   }

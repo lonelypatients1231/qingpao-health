@@ -964,6 +964,76 @@ public class MainActivity extends Activity {
             }, "tricy-update-dl").start();
         }
 
+        /**
+         * 后台自动登录（不打开任何界面）。
+         * 用户点「点击登录」时先走这里：现有 token 仍有效就直接复用；
+         * 否则静默续期（refresh_token / Cookie + 隐藏探测页，带已保存账号密码）。
+         * 成功回 {ok:true}（reused=true 表示原 token 仍可用）；
+         * 失败回 {ok:false, needManual:true}，由前端提示并让用户选择打开登录页。
+         * 真正打开登录页仍由 login() 负责。
+         */
+        @JavascriptInterface public void backgroundLogin(final String id) {
+            Logger.i("Login", "后台登录开始");
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String cur = SessionStore.token(MainActivity.this);
+                    boolean usable = false;
+                    if (cur != null && cur.length() > 20) {
+                        try {
+                            // 与旧版一致：用取数验证 token 是否真的失效。
+                            // overview 只有遇到 401 才抛 AUTH_EXPIRED；
+                            // 其它单项失败（网络/结构变化）不会误判成“登录失效”。
+                            Api.overview(cur, getPref("tz", "+0800"), 1);
+                            usable = true;
+                        } catch (Exception ignore) { }
+                    }
+                    Logger.i("Login", "现有 token 有效性=" + usable);
+                    final boolean reuse = usable;
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (reuse) {
+                                autoRenewFailed = false;
+                                lastAutoRenewAt = 0;
+                                JSONObject ok = new JSONObject();
+                                try {
+                                    ok.put("ok", true);
+                                    ok.put("reused", true);
+                                } catch (Exception ignore) { }
+                                Logger.i("Login", "token 仍有效，直接复用，不跑浏览器");
+                                deliver(id, ok.toString());
+                                return;
+                            }
+                            // 真正失效才走静默续期（refresh_token → Cookie/隐藏探测页）
+                            renewTokenAsync(new RenewCallback() {
+                                @Override public void done(String t) {
+                                    JSONObject r = new JSONObject();
+                                    boolean got = t != null && t.length() > 20;
+                                    try {
+                                        if (got) {
+                                            putPrefOuter("token", t);
+                                            SessionStore.saveToken(MainActivity.this, t, 0);
+                                            SessionStore.saveCookies(MainActivity.this);
+                                            autoRenewFailed = false;
+                                            lastAutoRenewAt = 0;
+                                            r.put("ok", true);
+                                            Logger.i("Login", "后台登录成功");
+                                        } else {
+                                            autoRenewFailed = true;
+                                            r.put("ok", false);
+                                            r.put("needManual", true);
+                                            r.put("error", "需要人工验证（验证码或密码）");
+                                            Logger.w("Login", "后台登录失败，需要人工");
+                                        }
+                                    } catch (Exception ignore) { }
+                                    deliver(id, r.toString());
+                                }
+                            });
+                        }
+                    });
+                }
+            }, "tricy-login-check").start();
+        }
+
         @JavascriptInterface public void login() {
             runOnUiThread(new Runnable() {
                 public void run() {

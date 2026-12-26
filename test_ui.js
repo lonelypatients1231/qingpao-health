@@ -721,9 +721,12 @@ function runTests(){
       ok(/keyCode:13/.test(m12), '兜底 Enter 键');
       ok(/getOwnPropertyDescriptor\(proto,'value'\)/.test(m12), '用原生 setter 绕过框架拦截');
       ok(/filled_no_action/.test(m12), '多路都失败时明确返回');
-      // 不再有前台反复自动尝试
+      // 点登录先试后台自动登录，失败后再由用户确认打开登录页（不偷偷自动重试）
       ok(!/_loginRetry/.test(src), '前端不再自动重试后台登录');
-      ok(!/sessionBusy/.test(m12), '桥接不再暴露后台登录忙碌状态');
+      ok(/backgroundLogin/.test(src), '点击登录会先试后台自动登录');
+      ok(/正在尝试后台自动登录/.test(src), '有后台自动登录提示');
+      ok(/打开登录页/.test(src), '失败后提供打开登录页');
+      ok(!/sessionBusy/.test(m12), '桥接不依赖旧的忙碌状态接口');
       ok(/只做一件事：把已保存的账号密码填进去，不自动提交/.test(lg9), '登录页只预填不提交');
       ok(!/private boolean advancing/.test(lg9), '去掉重复推进链的自动登录逻辑');
 
@@ -758,12 +761,17 @@ function runTests(){
       ok(/已有续期在进行，加入等待队列/.test(m10), '并发时排队而非新开');
       ok(/if \(!renewing\) \{/.test(m10), 'finishRenew 幂等');
       ok(/重复的 finishRenew 已忽略/.test(m10), '重复调用有日志');
-      ok(!/backgroundLogin/.test(m10), '去掉旧的后台登录桥接');
+      ok(/backgroundLogin/.test(m10), '原生提供后台自动登录桥接');
+      ok(/后台登录成功/.test(m10), '后台登录成功有日志');
+      ok(/需要人工验证/.test(m10), '失败标明需要人工');
       ok(/自动续期开始（/.test(m10), '自动续期有开始日志');
-      ok(/自动续期失败，等用户手动登录/.test(m10), '失败后交给用户');
-      ok(!/backgroundLogin\(id\)/.test(src), '前端不再调用后台登录');
+      ok(/自动续期失败，等用户手动登录/.test(m10), '自动续期失败交给用户');
+      ok(/backgroundLogin\(id\)/.test(src), '前端调用后台登录');
       ok((src.match(/login: function/g)||[]).length === 1, 'login 只有一个定义（无覆盖）');
-      ok(/try\{ window\.TricyBridge\.login\(\); \}catch\(e\)\{\}/.test(src), 'login 直接打开登录页');
+      ok(/function openLoginPage/.test(src), '保留直接打开登录页的入口');
+      ok(/TricyBridge\.login\(\)/.test(src) && /login: function\(\)\{ loginFlow\(\); \}/.test(src),
+         'login() 走「先后台再提示打开登录页」');
+      ok(/openConfirm\('需要手动登录'/.test(src), '后台失败后明确提示再打开登录页');
 
       console.log('--- 5e) 全部注入 JS 语法必须正确（防回归）---');
       const jsFiles = [
