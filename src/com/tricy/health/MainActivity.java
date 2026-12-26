@@ -1004,6 +1004,8 @@ public class MainActivity extends Activity {
         private String pendingLocateId = null;
         private boolean pendingLocateForce = false;
         private static final int REQ_LOC = 1001;
+        /** 单次提问在原生侧的总等待预算（含参数降级/重试）；前端超时应大于它。 */
+        private static final long AI_TOTAL_BUDGET_MS = 110000L;
 
         private boolean hasLocPerm() {
             if (android.os.Build.VERSION.SDK_INT < 23) return true;
@@ -1260,7 +1262,8 @@ public class MainActivity extends Activity {
                     try {
                         String base = trimSlash(baseUrl);
                         String url = base + (base.endsWith("/v1") ? "/models" : "/v1/models");
-                        String text = getJson(url, apiKey, 20000);
+                        String text = getJson(url, apiKey, 20000,
+                            "anthropic".equals(provider) ? "anthropic" : "bearer");
                         JSONObject o = new JSONObject(text);
                         JSONArray arr = o.optJSONArray("data");
                         if (arr == null) arr = o.optJSONArray("models");
@@ -1611,7 +1614,7 @@ public class MainActivity extends Activity {
 
                 if (provider.equals("anthropic")) {
                     if (baseUrl == null || baseUrl.isEmpty()) baseUrl = "https://api.anthropic.com";
-                    return anthropicCall(baseUrl, apiKey, model, messages, temperature, maxTokens);
+                    return anthropicCall(baseUrl, apiKey, model, messages, temperature, maxTokens, thinking);
                 }
                 // 默认 OpenAI 兼容
                 if (baseUrl == null || baseUrl.isEmpty()) baseUrl = "https://api.openai.com/v1";
@@ -1625,27 +1628,49 @@ public class MainActivity extends Activity {
         private String openaiCall(String base, String key, String model,
                                   JSONArray messages, double temperature, int maxTokens,
                                   boolean thinking) {
+            long startedAt = System.currentTimeMillis();
+            long deadline = startedAt + AI_TOTAL_BUDGET_MS;
+            Logger.i("AI", "请求开始 provider=openai model=" + model
+                + " thinking=" + (thinking ? "on" : "off") + " base=" + shortHost(base));
             try {
                 String url = trimSlash(base) + "/chat/completions";
-                JSONObject body = AiBody.buildOpenAi(model, messages, temperature, maxTokens, thinking);
+                JSONObject body = AiBody.buildOpenAi(base, model, messages, temperature, maxTokens, thinking);
+                // 关闭思考是否真的生效：把实际发送的控制参数记下来（不含密钥）
+                Logger.i("AI", "思考参数 " + AiBody.thinkingParamsForLog(body));
 
-                // 最多试 3 次：断连重试 → 参数不兼容时去掉该参数再试
+                // 最多试 3 次：断连重试 → 参数不兼容时去掉该参数再试。
+                // 总等待受 AI_TOTAL_BUDGET_MS 限制，避免前端超时后用户又等一轮。
                 String text = null;
                 Exception lastErr = null;
                 for (int attempt = 0; attempt < 3; attempt++) {
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 1000L) {
+                        lastErr = new Exception("等待模型超时（已超过 " + (AI_TOTAL_BUDGET_MS / 1000) + " 秒），请重试或换更快的模型");
+                        break;
+                    }
                     try {
-                        text = postJson(url, key, body.toString(), "Bearer", 180000);
+                        text = postJson(url, key, body.toString(), "Bearer", (int) Math.min(180000L, remain));
                         lastErr = null;
                         break;
                     } catch (Exception e) {
                         lastErr = e;
                         String m0 = msg(e);
-                        boolean paramIssue = false;
-                        if (m0 != null && (m0.contains("400") || m0.contains("参数"))) {
-                            paramIssue = AiBody.degrade(body, m0);
+                        // 401 Key 错 / 402 额度 / 429 频繁：重试没有意义，直接告诉用户
+                        if (m0 != null && (m0.contains("401") || m0.contains("402")
+                                || m0.contains("429") || m0.contains("API Key 不对")
+                                || m0.contains("额度不足") || m0.contains("太频繁"))) {
+                            break;
                         }
-                        if (!paramIssue) {
-                            // 网络抖动/被断开：等一下再试
+                        boolean clientErr = m0 != null && (m0.contains("400") || m0.contains("422") || m0.contains("参数"));
+                        if (clientErr) {
+                            if (AiBody.degrade(body, m0)) {
+                                Logger.i("AI", "参数降级后重试 " + AiBody.thinkingParamsForLog(body));
+                                continue;
+                            }
+                            break;      // 400/422 且无可降级参数：重复同一请求没有意义
+                        }
+                        // 网络抖动/被断开：等一下再试（不超过总预算）
+                        if (deadline - System.currentTimeMillis() > 3000L) {
                             try { Thread.sleep(400L * (attempt + 1)); } catch (InterruptedException ie) { }
                         }
                     }
@@ -1668,40 +1693,90 @@ public class MainActivity extends Activity {
                 JSONObject ok = new JSONObject();
                 ok.put("ok", true);
                 ok.put("text", content);
+                Logger.i("AI", "请求成功 耗时=" + (System.currentTimeMillis() - startedAt) + "ms");
                 return ok.toString();
             } catch (Exception e) {
+                Logger.w("AI", "请求失败 耗时=" + (System.currentTimeMillis() - startedAt)
+                    + "ms：" + msg(e));
                 return fail("AI 调用失败：" + msg(e), false);
             }
         }
 
         // ---- AI: Anthropic /v1/messages ----
         private String anthropicCall(String base, String key, String model,
-                                     JSONArray messages, double temperature, int maxTokens) {
+                                     JSONArray messages, double temperature, int maxTokens,
+                                     boolean thinking) {
+            long startedAt = System.currentTimeMillis();
+            long deadline = startedAt + AI_TOTAL_BUDGET_MS;
+            Logger.i("AI", "请求开始 provider=anthropic model=" + model
+                + " thinking=" + (thinking ? "on" : "off") + " base=" + shortHost(base));
             try {
-                String url = trimSlash(base) + "/v1/messages";
-                JSONObject body = new JSONObject();
-                body.put("model", model);
-                body.put("max_tokens", maxTokens);
-                body.put("temperature", temperature);
-                body.put("messages", messages);
-                String text = postJson(url, key, body.toString(), "x-api-key", 120000);
+                String url = anthropicMessagesUrl(base);
+                // system 必须是顶层字段；之前把 system 放进 messages，Anthropic 会直接 400
+                JSONObject body = AiBody.buildAnthropic(base, model, messages, temperature, maxTokens, thinking);
+                String text = null;
+                Exception lastErr = null;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 1000L) {
+                        lastErr = new Exception("等待模型超时（已超过 " + (AI_TOTAL_BUDGET_MS / 1000) + " 秒）");
+                        break;
+                    }
+                    try {
+                        text = postJson(url, key, body.toString(), "x-api-key", (int) Math.min(120000L, remain));
+                        lastErr = null;
+                        break;
+                    } catch (Exception e) {
+                        lastErr = e;
+                        String m0 = msg(e);
+                        if (m0 != null && (m0.contains("401") || m0.contains("402")
+                                || m0.contains("429") || m0.contains("API Key 不对")
+                                || m0.contains("额度不足") || m0.contains("太频繁"))) {
+                            break;
+                        }
+                        // 参数不兼容时连续降级重试（thinking/output_config/temperature）；
+                        // 400/422 且无可降级参数时重发同一请求没有意义
+                        if (m0 != null && (m0.contains("400") || m0.contains("422") || m0.contains("参数"))) {
+                            if (AiBody.degradeAnthropic(body, m0)) {
+                                Logger.i("AI", "Anthropic 参数降级后重试");
+                                continue;
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                }
+                if (text == null) throw (lastErr != null) ? lastErr : new Exception("请求未完成");
                 JSONObject o = new JSONObject(text);
                 JSONArray blocks = o.optJSONArray("content");
                 if (blocks == null || blocks.length() == 0)
                     return fail("模型没返回内容：" + clip(text), false);
                 StringBuilder sb = new StringBuilder();
+                boolean sawThinking = false;
+                String stopReason = o.optString("stop_reason", "");
                 for (int i = 0; i < blocks.length(); i++) {
                     JSONObject b = blocks.optJSONObject(i);
-                    if (b != null && "text".equals(b.optString("type", "")))
-                        sb.append(b.optString("text", ""));
+                    if (b == null) continue;
+                    String type = b.optString("type", "");
+                    if ("text".equals(type)) sb.append(b.optString("text", ""));
+                    else if ("thinking".equals(type)) sawThinking = true;
                 }
                 String content = sb.toString();
-                if (content.isEmpty()) return fail("模型返回空内容", false);
+                if (content.isEmpty()) {
+                    if (sawThinking) {
+                        return fail("模型只输出了思考过程、没有正式回答（stop_reason="
+                            + (stopReason.isEmpty() ? "无" : stopReason)
+                            + "）。思考模式可能没被接口接受，请确认「思考模式：关」后重试，或换非推理模型。", false);
+                    }
+                    return fail("模型返回空内容（stop_reason=" + (stopReason.isEmpty() ? "无" : stopReason) + "）", false);
+                }
                 JSONObject ok = new JSONObject();
                 ok.put("ok", true);
                 ok.put("text", content);
+                Logger.i("AI", "请求成功 耗时=" + (System.currentTimeMillis() - startedAt) + "ms");
                 return ok.toString();
             } catch (Exception e) {
+                Logger.w("AI", "请求失败 耗时=" + (System.currentTimeMillis() - startedAt) + "ms：" + msg(e));
                 return fail("AI 调用失败：" + msg(e), false);
             }
         }
@@ -1750,13 +1825,23 @@ public class MainActivity extends Activity {
 
         /** GET JSON，带 Bearer */
         private String getJson(String url, String key, int timeoutMs) throws Exception {
+            return getJson(url, key, timeoutMs, "bearer");
+        }
+
+        /** mode: bearer = OpenAI 兼容；anthropic = Claude/AMD messages 接口的 x-api-key。 */
+        private String getJson(String url, String key, int timeoutMs, String mode) throws Exception {
             java.net.HttpURLConnection c =
                 (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
             try {
                 c.setRequestMethod("GET");
                 c.setConnectTimeout(15000);
                 c.setReadTimeout(timeoutMs);
-                c.setRequestProperty("Authorization", "Bearer " + key);
+                if ("anthropic".equals(mode)) {
+                    c.setRequestProperty("x-api-key", key);
+                    c.setRequestProperty("anthropic-version", "2023-06-01");
+                } else {
+                    c.setRequestProperty("Authorization", "Bearer " + key);
+                }
                 c.setRequestProperty("Accept", "application/json");
                 int code = c.getResponseCode();
                 java.io.InputStream in = (code >= 400) ? c.getErrorStream() : c.getInputStream();
@@ -1824,6 +1909,13 @@ public class MainActivity extends Activity {
                quot = "&" + "quot;";
         return s.replace("&", amp).replace("<", lt).replace(">", gt)
                 .replace("\"", quot);
+    }
+
+    /** Anthropic messages 地址：base 末尾带不带 /v1 都接受，避免拼成 /v1/v1/messages。 */
+    private static String anthropicMessagesUrl(String base) {
+        String b = trimSlash(base);
+        if (b.endsWith("/v1")) b = b.substring(0, b.length() - 3);
+        return b + "/v1/messages";
     }
 
     private static String shortHost(String u) {

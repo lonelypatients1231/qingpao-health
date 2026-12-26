@@ -222,7 +222,11 @@ function runTests(){
       ok(/function loadWeather/.test(src), '有天气加载');
       ok(/function weatherDigest/.test(src), '有天气摘要');
       ok(/weatherAsync/.test(src), '走原生天气请求');
-      ok(/\+ weatherDigest\(\)/.test(src), '提示词包含天气');
+      // 设置面板不能只读“手动城市”而显示未设置——自动定位/天气也算已配置
+      ok(/function aiWeatherLabel/.test(src), '天气状态有统一展示函数');
+      ok(/label:'天气城市', sub: aiWeatherLabel\(\)/.test(src), 'AI 设置面板显示自动定位/天气状态');
+      ok(/savedGeo\(\)/.test(src) && /自动定位/.test(src), '自动定位会显示为已配置');
+      ok(/weatherDigest\(\)/.test(src), '提示词包含天气');
       ok(/必须结合天气/.test(src), '明确要求结合天气给建议');
       ok(/id="wxChip"/.test(aiHtml), '首页有天气条容器');
       ok(/function renderWeatherChip/.test(src), '有天气条渲染');

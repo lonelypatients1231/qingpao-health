@@ -81,14 +81,20 @@ function callAsync(kind, days){
     setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; reject(new Error('请求超时')); } }, 180000);
   });
 }
-function callAi(cfg, req){
+function callAi(cfg, req, timeoutMs){
   if(!has()) return Promise.reject(new Error('没有原生桥'));
   var id = 'a' + (++asyncSeq);
+  var ms = Number(timeoutMs) > 1000 ? Number(timeoutMs) : 120000;
   return new Promise(function(resolve, reject){
     asyncWaiters[id] = {resolve:resolve, reject:reject};
     try{ window.TricyBridge.aiAsync(JSON.stringify(cfg), JSON.stringify(req), id); }
     catch(e){ delete asyncWaiters[id]; reject(e); }
-    setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; reject(new Error('AI 请求超时')); } }, 130000);
+    setTimeout(function(){
+      if(asyncWaiters[id]){
+        delete asyncWaiters[id];
+        reject(new Error('等待模型超时（' + Math.round(ms/1000) + ' 秒）。可以重试，或换一个更快的模型'));
+      }
+    }, ms);
   });
 }
 
@@ -286,6 +292,7 @@ function openPicker(title, options, current, onPick, opts){
     items.forEach(function(opt){
       var row = document.createElement('div');
       row.className = 'pk-item' + (String(opt.value) === String(current) ? ' on' : '');
+      row.setAttribute('data-v', String(opt.value));
       row.innerHTML = '<span class="pk-txt">' + esc(opt.label) +
         (opt.sub ? '<span class="pk-sub">' + esc(opt.sub) + '</span>' : '') + '</span>' +
         (String(opt.value) === String(current) ? '<span class="pk-check">✓</span>' : '');
@@ -3048,7 +3055,7 @@ function renderMe(){
   h.push('</div>');
 
   // AI 模型
-  h.push('<h2>AI 模型</h2><div class="card">');
+  h.push('<h2 id="aiModelSec">AI 模型</h2><div class="card">');
   var prov = gs('aiProvider','openai');
   h.push('<div class="form-row"><label>协议</label>' +
     '<button class="fake-select" onclick="P.pickProvider()">' +
@@ -3068,6 +3075,8 @@ function renderMe(){
   h.push('<div class="notice" style="margin:12px 0;font-size:11.5px;line-height:1.65">' +
     '提示词已内置：自动带上你的数据和运动健康知识库（心率区间、睡眠分期、' +
     '训练负荷、跑力、营养、损伤防护等），说清目标距离与成绩就能排课表。</div>');
+  h.push('<div class="help" style="margin:-4px 0 10px">若已关闭思考仍长时间等待：可能是模型较慢，或该接口不认关闭思考的参数。' +
+    'AI 设置里可查看发给模型的数据，调试日志会记录实际发送的关闭参数。</div>');
   h.push('<div class="rowend"><button class="btn ghost" onclick="P.testAi()">测试连通</button>'+
     '<button class="btn" onclick="P.saveAi()">保存</button></div>');
   h.push('</div>');
@@ -3185,6 +3194,20 @@ function aiThinking(){
   return gs('aiThinking','0') === '1';
 }
 
+/** AI 设置面板里的天气状态：自动定位/天气也算已配置，不能只说“未设置” */
+function aiWeatherLabel(){
+  if(weatherUsable()){
+    var g = savedGeo();
+    return weatherLine() + (g && g.lat ? ' · 自动定位' : ' · 备用城市');
+  }
+  if(WEATHER && WEATHER.ok) return weatherLine() + '（数据已过期，正在刷新）';
+  var g2 = savedGeo();
+  if(g2 && g2.lat) return '已定位，正在获取天气…';
+  var c = cityName();
+  if(c) return c + ' · 备用城市（定位失败时使用）';
+  return '未获取（定位失败时可手动指定备用城市）';
+}
+
 function aiCfg(){
   return { provider: gs('aiProvider','openai'), baseUrl: gs('aiBase',''),
     apiKey: gs('aiKey',''), model: gs('aiModel',''),
@@ -3206,6 +3229,7 @@ var WEATHER_LOADING = null;
 var WEATHER_FAIL_AT = 0;
 var WEATHER_FAIL_SKIP_MS = 5 * 60 * 1000;
 var LOCATING = null;
+var GEO_FAIL_SKIP_MS = 5 * 60 * 1000;
 
 function cityName(){ return (gs('city','') || '').trim(); }
 
@@ -3221,8 +3245,30 @@ function savedGeo(){
 function geoText(){
   var g = savedGeo();
   if(!g || !g.lat) return '未定位';
+  var age = g.at ? (Date.now() - g.at) : 0;
   return '已定位 · 精度 ' + Math.round(g.acc || 0) + 'm' +
-    (g.at ? (' · ' + hm(new Date(g.at)) + ' 更新') : '');
+    (g.at ? (' · ' + hm(new Date(g.at)) + ' 更新') : '') +
+    (g.at && age >= GEO_TTL_MS ? '（定位较旧，会自动重试）' : '');
+}
+
+function geoFresh(g){
+  return !!(g && g.lat && g.lon && g.at && (Date.now() - g.at) < GEO_TTL_MS);
+}
+
+/** 自动定位失败后的冷却：避免每分钟都等一次 12 秒定位 */
+function geoRetryBlocked(g){
+  return !!(g && g.fail && g.triedAt &&
+    (Date.now() - g.triedAt) < GEO_FAIL_SKIP_MS);
+}
+
+/** 记录一次定位失败（保留上次位置用于显示，但不再把它当新鲜定位） */
+function markGeoFailure(){
+  var g = savedGeo();
+  if(!g || !g.lat) return;
+  g.triedAt = Date.now();
+  g.fail = 1;
+  try{ ss('geo', JSON.stringify(g)); }catch(e){}
+  renderGeoInfo();
 }
 
 function renderGeoInfo(){
@@ -3241,65 +3287,89 @@ function renderWeatherValue(){
   if(el) el.textContent = weatherLine();
 }
 
-/** 天气/坐标是否还在有效期内 */
-function weatherFresh(){
-  if(!WEATHER || !WEATHER.ok) return false;
-  var wt = Number(WEATHER.at) || 0;
-  if(!wt || (Date.now() - wt) >= WEATHER_TTL_MS) return false;
-  var g = savedGeo();
-  if(g && g.lat){
-    // 有定位时：坐标过期也要刷新（换了城市不能继续用旧坐标）
-    if(!g.at || (Date.now() - g.at) >= GEO_TTL_MS) return false;
-    return true;
-  }
-  // 没有定位（手动城市兜底）时只看天气本身是否过期
-  return true;
+/** 天气数据本身是否新鲜（用于 AI/界面，不要求定位也新鲜） */
+function weatherUsable(){
+  var w = WEATHER;
+  if(!w || !w.ok) return false;
+  var wt = Number(w.at) || 0;
+  return wt > 0 && (Date.now() - wt) < WEATHER_TTL_MS;
 }
 
-/** 取坐标：优先用 30 分钟内的定位；过期会请求系统重新定位 */
+/**
+ * 是否需要（重新）定位和取天气：
+ * 天气过期，或天气还新但定位已过期（可能换了城市）。
+ * 自动定位失败/被拒后在冷却期内视为可用，避免每分钟重复弹权限或等 12 秒。
+ */
+function weatherFresh(){
+  if(!weatherUsable()) return false;
+  var g = savedGeo();
+  if(!g || !g.lat || !g.lon) return true;
+  if(geoFresh(g)) return true;
+  if(geoRetryBlocked(g)) return true;
+  var denied = Number(gs('geoDeniedAt','0')) || 0;
+  if(denied && (Date.now() - denied) < GEO_DENIED_SKIP_MS) return true;
+  return false;
+}
+
+/** 取坐标：30 分钟内直接用；过期自动向系统重新定位（带失败冷却） */
 function getCoords(force){
   var saved = savedGeo();
-  if(!force && saved && saved.lat && saved.lon &&
-     (Date.now() - (saved.at || 0)) < GEO_TTL_MS){
-    return Promise.resolve(saved);
+  if(!force && saved && saved.lat && saved.lon){
+    if(geoFresh(saved) || geoRetryBlocked(saved)) return Promise.resolve(saved);
+    var denied0 = Number(gs('geoDeniedAt','0')) || 0;
+    if(denied0 && (Date.now() - denied0) < GEO_DENIED_SKIP_MS) return Promise.resolve(saved);
   }
   if(!has()) return Promise.resolve(saved && saved.lat ? saved : null);
-  // 自动刷新时用户拒绝过定位 → 24 小时内不再反复弹权限框；手动「重新定位」仍会请求
-  if(!force){
-    var denied = Number(gs('geoDeniedAt','0')) || 0;
-    if(denied && (Date.now() - denied) < GEO_DENIED_SKIP_MS){
-      return Promise.resolve(saved && saved.lat ? saved : null);
-    }
-  }
   if(LOCATING) return LOCATING;
   var id = 'g' + (++asyncSeq);
   LOCATING = new Promise(function(resolve){
+    var finish = function(val){
+      LOCATING = null;
+      resolve(val);
+    };
     asyncWaiters[id] = {
       resolve: function(r){
-        LOCATING = null;
-        if(r && r.ok && r.lat){
-          ss('geo', JSON.stringify({ lat: r.lat, lon: r.lon, acc: r.acc, at: Date.now() }));
+        if(r && r.ok && r.lat && r.lon){
+          // ⚠️ 必须用系统给的定位时间，不能写 Date.now()：
+          // 强制刷新失败时原生会退回旧位置；写成当前时间会让旧位置看起来“刚更新”。
+          var fixedAt = Number(r.at) || 0;
+          if(!fixedAt || fixedAt > Date.now() + 60000) fixedAt = Date.now();
+          var stale = (Date.now() - fixedAt) >= GEO_TTL_MS;
+          var g = { lat:r.lat, lon:r.lon, acc:r.acc, at:fixedAt,
+                    triedAt:Date.now(), fail: stale ? 1 : 0 };
+          try{ ss('geo', JSON.stringify(g)); }catch(e){}
           ss('geoDeniedAt','');
           renderGeoInfo();
-          resolve(savedGeo());
+          finish(g);
         } else {
           var em = String((r && r.error) || '');
           if(/权限|denied|permission/i.test(em)) ss('geoDeniedAt', String(Date.now()));
+          markGeoFailure();
           // 定位失败：退回上次坐标，至少还能显示大致天气
-          resolve(saved && saved.lat ? saved : null);
+          finish(saved && saved.lat ? saved : null);
         }
       },
       reject: function(){
-        LOCATING = null;
-        resolve(saved && saved.lat ? saved : null);
+        markGeoFailure();
+        finish(saved && saved.lat ? saved : null);
       }
     };
     try{
       // 优先用强制刷新接口，绕开原生 30 分钟最近位置缓存
       if(window.TricyBridge.locateFreshAsync) window.TricyBridge.locateFreshAsync(id);
       else window.TricyBridge.locateAsync(id);
-    }catch(e){ delete asyncWaiters[id]; LOCATING=null; resolve(saved && saved.lat ? saved : null); }
-    setTimeout(function(){ if(asyncWaiters[id]){ delete asyncWaiters[id]; LOCATING=null; resolve(saved && saved.lat ? saved : null); } }, 30000);
+    }catch(e){
+      delete asyncWaiters[id];
+      markGeoFailure();
+      finish(saved && saved.lat ? saved : null);
+    }
+    setTimeout(function(){
+      if(asyncWaiters[id]){
+        delete asyncWaiters[id];
+        markGeoFailure();
+        finish(saved && saved.lat ? saved : null);
+      }
+    }, 30000);
   });
   return LOCATING;
 }
@@ -3342,31 +3412,33 @@ function saveWeather(r){
 
 /** 取天气：自动定位 → 按坐标查；定位失败退回手动城市。force=true 时强制刷新定位和天气。 */
 function loadWeather(force){
+  // 先把上次保存的天气显示出来（避免定位/网络慢时天气条空白）
+  if(!WEATHER){
+    try{
+      var initTxt = gs('wx_last','') || gs(weatherCacheKey(),'');
+      if(initTxt){
+        var ini = JSON.parse(initTxt);
+        if(ini && ini.ok){
+          ini._day = weatherCacheKey();
+          WEATHER = ini;
+          renderWeatherChip();
+          renderGeoInfo();
+        }
+      }
+    }catch(e){}
+  }
   if(!force && weatherFresh()) return Promise.resolve(WEATHER);
   // 天气源失败后 5 分钟内不自动重试，避免每分钟请求一次
   if(!force && WEATHER_FAIL_AT && (Date.now() - WEATHER_FAIL_AT) < WEATHER_FAIL_SKIP_MS){
     return Promise.resolve(WEATHER);
   }
-
-  if(!force){
-    var cachedTxt = gs('wx_last','') || gs(weatherCacheKey(),'');
-    if(cachedTxt){
-      try{
-        var o = JSON.parse(cachedTxt);
-        if(o && o.ok && o.at && (Date.now() - o.at) < WEATHER_TTL_MS){
-          // 还要确认坐标没过期；否则继续往下走重新定位
-          var g0 = savedGeo();
-          var gOk = !g0 || !g0.lat || (Date.now() - (g0.at||0)) < GEO_TTL_MS;
-          if(gOk){ WEATHER = o; WEATHER._day = weatherCacheKey(); renderWeatherChip(); renderGeoInfo(); return Promise.resolve(o); }
-        }
-      }catch(e){}
-    }
-  }
-  if(!has()) return Promise.resolve(null);
+  if(!has()) return Promise.resolve(WEATHER);
   if(WEATHER_LOADING) return WEATHER_LOADING;
 
   WEATHER_LOADING = getCoords(force).then(function(g){
-    if(g && g.lat != null){
+    // 只有“新鲜”的位置才用来取天气。若强制刷新失败退回了旧位置，
+    // 继续用旧坐标取天气会得到“新时间戳的旧地点天气”，看起来就像定位永远不刷新。
+    if(g && g.lat != null && g.lon != null && geoFresh(g)){
       return fetchWeatherByCoord(g.lat, g.lon).then(function(w){
         if(w){ w.city = w.city || '当前位置'; return w; }
         return null;
@@ -3406,7 +3478,8 @@ function renderWeatherChip(){
   if(!el) return;
   var w = WEATHER;
   if(!w || !w.ok){ el.innerHTML = ''; return; }
-  var icon = w.code === 0 ? '☀️' : (w.code <= 3 ? '⛅' : (w.code >= 61 ? '🌧️' : (w.code >= 95 ? '⛈️' : '🌤️')));
+  var code = Number(w.code);
+  var icon = code === 0 ? '☀️' : (code >= 95 ? '⛈️' : (code >= 61 ? '🌧️' : (code <= 3 ? '⛅' : '🌤️')));
   el.innerHTML = '<div class="wx">' +
     '<span class="wx-ic">' + icon + '</span>' +
     '<span class="wx-t">' + Math.round(w.temp) + '°</span>' +
@@ -3419,7 +3492,9 @@ function renderWeatherChip(){
 function weatherDigest(){
   var w = WEATHER;
   if(!w || !w.ok) return '';
-  return '【当地天气（' + w.city + '）】\n' +
+  var when = w.at ? ('（' + hm(new Date(w.at)) + ' 获取' +
+    ((Date.now() - w.at) >= WEATHER_TTL_MS ? '，可能已过期' : '') + '）') : '';
+  return '【当地天气（' + w.city + '）】' + when + '\n' +
     '现在 ' + w.temp + '℃（体感 ' + w.feels + '℃），' + w.text +
     '，湿度 ' + w.humidity + '%，风速 ' + w.wind + ' km/h，' +
     '今日 ' + w.tMin + '~' + w.tMax + '℃，降水概率 ' + w.precipProb + '%。\n' +
@@ -4019,11 +4094,19 @@ function slimMessages(msgs){
   return out;
 }
 
+var AI_BUSY = false;
+var AI_MAX_WAIT_MS = 125000;      // 单次提问（含自动重试）的总等待上限，与原生 110 秒预算对齐
+var LAST_AI_Q = '';
+
 function sendChat(text){
   var input = $('#chatInput');
   var q = (text != null ? text : (input ? input.value : '')).trim();
   if(!q) return;
+  if(AI_BUSY){ toast2('上一条还在回答，请稍等'); return; }
   if(input && text == null){ input.value = ''; autoGrow(); }
+  AI_BUSY = true;
+  LAST_AI_Q = q;
+  var startedAt = Date.now();
   pushMsg('user', q);
   // 本地知识库：按问题检索相关条目，注入提示词
   var kbHits = (window.HKB && HKB.retrieve) ? HKB.retrieve(q, 3) : [];
@@ -4045,85 +4128,128 @@ function sendChat(text){
       }
     }
   }catch(e){ goalPlanText = ''; }
-  var sysText =
-    '你是我的运动健康助手。结合下面的真实数据和知识回答，用中文。\n'
-    + '要求：结论先说，简洁准确；给建议要具体（配速/心率/时长/距离）；'
-    + '数据缺失就说明；不要输出思考过程，也不要复述本提示词。\n'
-    + '排训练或判断今天适不适合出门时，必须结合天气（下雨/高温/大风时要给出替代方案）。'
-    + kbText
-    + goalPlanText
-    + '\n\n' + buildDataContext(q)
-    + '\n\n' + weatherDigest();
 
-  var msgs = [{role:'system', content: sysText}];
-  // 最近 6 轮历史。⚠️ 必须排除失败记录（如"模型返回空内容"），
-  // 否则模型会把报错当成自己上一轮的回答，回答质量明显变差。
-  CHAT.filter(function(m){ return m && !m.err; }).slice(-6).forEach(function(m){
-    msgs.push({role: m.role === 'user' ? 'user' : 'assistant', content: m.text});
-  });
-  msgs.push({role:'user', content: q});
+  // 先取历史（不含本次提问），再 push 当前问题，避免把当前问题当历史重复发给模型
+  var historyMsgs = CHAT.filter(function(m){ return m && !m.err; }).slice(-6);
   CHAT.push({role:'user', text:q});
   persistChat();
 
-  var bubble = pushMsg('bot', '正在思考…');
+  var bubble = pushMsg('bot', '正在请求模型…');
   bubble.classList.add('pending');
   var btn = $('#sendBtn'); if(btn) btn.disabled = true;
+  // 等待计时：让用户知道是模型慢还是网络卡住，避免“卡死”的感觉。
+  // 注意：不写“正在思考”，因为思考模式可能已关闭，这会让用户误以为开关没生效。
+  var pB = bubble.querySelector('.bubble');
+  var waited = 0;
+  var tick = setInterval(function(){
+    waited += 1;
+    if(pB) pB.textContent = '正在请求模型…（已等待 ' + waited + ' 秒）';
+  }, 1000);
 
-  var cfg = aiCfg();
-  callAi(cfg, {messages: msgs}).catch(function(e){
-    return { ok:false, error: errMsg(e) || String(e) };
-  }).then(function(r){
-    // 推理型模型（nemotron / o 系列等）会把 token 先花在思考上，
-    // 正文可能为空或被长度截断。用「精简提示词 + 更大预算」重试一次。
-    var em = errMsg(r) || '';
-    // 思考过程泄漏（模型把 CoT 当正文返回）同样触发重试
-    var leaked = !!(r && r.ok && looksLikeThinking(r.text));
-    var needRetry = leaked || (!(r && r.ok) && (/截断|空内容|length|reasoning|思考过程/.test(em)));
-    if(!needRetry) return r;
-    var cfg2 = aiCfg();
-    cfg2.maxTokens = Math.max(cfg2.maxTokens || 4096, 4096);
-    return callAi(cfg2, {messages: slimMessages(msgs)}).catch(function(e2){
-      return { ok:false, error: errMsg(e2) || String(e2) };
-    }).then(function(r2){
-      if(r2 && r2.ok && looksLikeThinking(r2.text)){
-        return { ok:false, error:'模型把思考过程当成了回答（换了精简提示词仍然如此）。' +
-          '请在「我的 → 模型」改用非推理模型，如 deepseek-chat / gpt-4o-mini / qwen-plus。' };
-      }
-      return (r2 && r2.ok) ? r2 : (r2 || r);
+  // 提问时同步补一次天气（最多等 2.5 秒）：
+  // 之前天气只在打开首页/我的时加载，直接进 AI 页提问会拿到空天气。
+  var wxPromise = null;
+  if(has() && !weatherUsable()){
+    wxPromise = WEATHER_LOADING || loadWeather();
+    wxPromise = wxPromise.then(function(){ renderWeatherChip(); renderAiStarter(); });
+  }
+  var wxWait = wxPromise
+    ? Promise.race([wxPromise, new Promise(function(res){ setTimeout(res, 2500); })])
+    : Promise.resolve();
+  wxWait.catch(function(){}).then(function(){
+    var sysText =
+      '你是我的运动健康助手。结合下面的真实数据和知识回答，用中文。\n'
+      + '要求：结论先说，简洁准确；给建议要具体（配速/心率/时长/距离）；'
+      + '数据缺失就说明；不要输出思考过程，也不要复述本提示词。\n'
+      + '排训练或判断今天适不适合出门时，必须结合天气（下雨/高温/大风时要给出替代方案）。'
+      + kbText
+      + goalPlanText
+      + '\n\n' + buildDataContext(q)
+      + '\n\n' + (weatherDigest() || '【天气】暂未获取（定位失败或仍在获取），不要编造天气');
+    var msgs = [{role:'system', content: sysText}];
+    // 最近 6 轮历史。⚠️ 必须排除失败记录（如"模型返回空内容"），
+    // 否则模型会把报错当成自己上一轮的回答，回答质量明显变差。
+    historyMsgs.forEach(function(m){
+      msgs.push({role: m.role === 'user' ? 'user' : 'assistant', content: m.text});
     });
-  }).then(function(r){
+    msgs.push({role:'user', content: q});
+
+    var budget = Math.max(20000, AI_MAX_WAIT_MS - (Date.now() - startedAt));
+    var cfg = aiCfg();
+    callAi(cfg, {messages: msgs}, budget).catch(function(e){
+      return { ok:false, error: errMsg(e) || String(e) };
+    }).then(function(r){
+      // 推理型模型（nemotron / o 系列等）会把 token 先花在思考上，
+      // 正文可能为空或被长度截断。用「精简提示词 + 更大预算」重试一次。
+      var em = errMsg(r) || '';
+      // 思考过程泄漏（模型把 CoT 当正文返回）同样触发重试
+      var leaked = !!(r && r.ok && looksLikeThinking(r.text));
+      var needRetry = leaked || (!(r && r.ok) && (/截断|空内容|length|reasoning|思考过程/.test(em)));
+      if(!needRetry) return r;
+      var left = AI_MAX_WAIT_MS - (Date.now() - startedAt);
+      if(left < 8000) return r;    // 不为自动重试再让用户多等两分钟
+      var cfg2 = aiCfg();
+      cfg2.maxTokens = Math.max(cfg2.maxTokens || 4096, 4096);
+      return callAi(cfg2, {messages: slimMessages(msgs)}, left).catch(function(e2){
+        return { ok:false, error: errMsg(e2) || String(e2) };
+      }).then(function(r2){
+        if(r2 && r2.ok && looksLikeThinking(r2.text)){
+          return { ok:false, error:'模型把思考过程当成了回答（换了精简提示词仍然如此）。' +
+            '请在「AI 问答 → 设置」改用非推理模型，如 deepseek-chat / gpt-4o-mini / qwen-plus。' };
+        }
+        return (r2 && r2.ok) ? r2 : (r2 || r);
+      });
+    }).then(function(r){
+      clearInterval(tick);
+      AI_BUSY = false;
+      if(btn) btn.disabled = false;
+      bubble.classList.remove('pending');
+      if(r && r.ok && looksLikeThinking(r.text)){
+        // 双保险：即使走到这里也不展示思考过程
+        bubble.classList.remove('bot');
+        bubble.classList.add('err');
+        bubble.querySelector('.bubble').textContent =
+          '模型把思考过程当成了回答。请改用非推理模型（如 deepseek-chat / gpt-4o-mini）。';
+        return;
+      }
+      if(r && r.ok){
+        bubble.querySelector('.bubble').innerHTML = mdToHtml(r.text);
+        CHAT.push({role:'bot', text:r.text});
+        persistChat();                       // ← 关键：AI 回复也要落盘
+      } else {
+        bubble.classList.remove('bot');
+        bubble.classList.add('err');
+        var emText = errMsg(r) || '请求失败';
+        bubble.querySelector('.bubble').textContent = emText;
+        CHAT.push({role:'bot', text:emText, err:true});
+        persistChat();
+      }
+      chatToBottom(true);
+    }).catch(function(e){
+      clearInterval(tick);
+      AI_BUSY = false;
+      if(btn) btn.disabled = false;
+      bubble.classList.remove('pending');
+      bubble.classList.remove('bot');
+      bubble.classList.add('err');
+      var em2 = errMsg(e) || '请求失败';
+      bubble.querySelector('.bubble').textContent = em2;
+      CHAT.push({role:'bot', text:em2, err:true});
+      persistChat();
+      var log = $('#chatLog'); if(log) log.scrollTop = log.scrollHeight;
+    });
+  }).catch(function(e){
+    // 兜底：构建上下文/思考预算等同步异常也不能让 AI_BUSY 永远卡住
+    clearInterval(tick);
+    AI_BUSY = false;
     if(btn) btn.disabled = false;
     bubble.classList.remove('pending');
-    if(r && r.ok && looksLikeThinking(r.text)){
-      // 双保险：即使走到这里也不展示思考过程
-      bubble.classList.remove('bot');
-      bubble.classList.add('err');
-      bubble.querySelector('.bubble').textContent =
-        '模型把思考过程当成了回答。请改用非推理模型（如 deepseek-chat / gpt-4o-mini）。';
-      return;
-    }
-    if(r && r.ok){
-      bubble.querySelector('.bubble').innerHTML = mdToHtml(r.text);
-      CHAT.push({role:'bot', text:r.text});
-      persistChat();                       // ← 关键：AI 回复也要落盘
-    } else {
-      bubble.classList.remove('bot');
-      bubble.classList.add('err');
-      var emText = errMsg(r) || '请求失败';
-      bubble.querySelector('.bubble').textContent = emText;
-      CHAT.push({role:'bot', text:emText, err:true});
-      persistChat();
-    }
-    chatToBottom(true);
-  }).catch(function(e){
-    if(btn) btn.disabled = false;
     bubble.classList.remove('bot');
     bubble.classList.add('err');
-    var em2 = errMsg(e) || '请求失败';
-    bubble.querySelector('.bubble').textContent = em2;
-    CHAT.push({role:'bot', text:em2, err:true});
+    var em3 = errMsg(e) || (e && e.message) || '请求失败';
+    bubble.querySelector('.bubble').textContent = em3;
+    CHAT.push({role:'bot', text:em3, err:true});
     persistChat();
-    var log = $('#chatLog'); if(log) log.scrollTop = log.scrollHeight;
   });
 }
 
@@ -4133,7 +4259,7 @@ var AI_STARTERS = [
   { img:'icons/yoga.png', ic:'🌙', t:'我昨晚睡得怎么样？', q:'分析一下我昨晚的睡眠质量，指出问题' },
   { img:'icons/running.png', ic:'🏃', t:'今天适合跑步吗？', q:'根据我的心率、HRV 和天气，今天适合跑步吗？' },
   { img:'icons/generic.png', ic:'📅', t:'帮我排这周的训练', q:'根据我最近的数据和天气，帮我安排这周的跑步训练' },
-  { img:null, ic:'⚡', t:'如何提升配速？', q:'我现在 7:23/km 心率就到 147，怎么提升配速？' }
+  { img:null, ic:'⚡', t:'如何提升配速？', q:'根据我最近的跑步数据，怎么提升配速？' }
 ];
 
 function renderAiStarter(){
@@ -4145,7 +4271,7 @@ function renderAiStarter(){
       'onerror="this.style.display=\'none\';this.parentNode.textContent=\'🏃\';"></div>' +
     '<div class="st-t">今天想练点什么？</div>' +
     '<div class="st-s">我会结合你的睡眠、心率、HRV、运动记录' +
-      (gs('city','') ? '和当地天气' : '') + '来回答</div>' +
+      (weatherUsable() ? '和当地天气' : '') + '来回答</div>' +
     '</div>';
   if(!configured){
     h += '<div class="notice" style="margin:0 2px 12px">还没配置 AI 模型，先点右上角 ⚙ 选模型</div>';
@@ -4169,13 +4295,20 @@ function renderAiStarter(){
 function openAiSheet(){
   var th = aiThinking();
   var model = gs('aiModel','');
-  var city = gs('city','');
+  // 打开面板时如果天气还没取到，补一次；拿到后只刷新这一行文字
+  if(has() && !weatherUsable() && !WEATHER_LOADING){
+    loadWeather().then(function(){
+      var row = document.querySelector('#pkMask .pk-item[data-v="weather"] .pk-sub');
+      if(row) row.textContent = aiWeatherLabel();
+      renderAiStarter();
+    });
+  }
   openPicker('AI 设置', [
     { value:'think', label:'思考模式：' + (th ? '开' : '关'),
       sub: th ? '模型先思考再答，慢一些' : '直接回答，更快更省（推荐）' },
     { value:'model', label:'模型设置', sub: model || '还没选模型' },
-    { value:'weather', label:'天气城市', sub: city || '未设置（用于结合天气给建议）' },
-    { value:'data', label:'查看 AI 能看到的数据', sub:'本次提问会把这些内容发给模型' },
+    { value:'weather', label:'天气城市', sub: aiWeatherLabel() },
+    { value:'data', label:'查看 AI 能看到的数据', sub:'按最近一次提问生成（没有则展示当前数据）' },
     { value:'clear', label:'清空对话记录' }
   ], null, function(v){
     if(v === 'think'){ 
@@ -4183,7 +4316,15 @@ function openAiSheet(){
       toast2(th ? '思考已关闭' : '思考已开启');
     } else if(v === 'model'){
       go('me');
-      setTimeout(function(){ var el = document.querySelector('#meBody'); if(el) window.scrollTo(0, el.offsetTop); }, 60);
+      // 之前滚到「我的」页顶部，而模型设置在中下部，点了等于没跳。
+      setTimeout(function(){
+        var el = document.getElementById('aiModelSec') ||
+          document.querySelector('#meBody');
+        if(el){
+          var y = el.getBoundingClientRect().top + window.pageYOffset - 12;
+          window.scrollTo(0, Math.max(0, y));
+        }
+      }, 80);
     } else if(v === 'weather'){
       P.editCity();
     } else if(v === 'data'){
@@ -4217,10 +4358,21 @@ function showTextViewer(title, text){
 
 /** 展示「模型这次能看到什么数据」——排查回答不对时非常有用 */
 function showAiData(){
-  var txt = '';
-  try{ txt = buildDataContext('') + '\n\n' + (weatherDigest() || '【天气】未获取或未授权定位'); }
-  catch(e){ txt = '生成失败：' + (e && e.message || e); }
-  showTextViewer('AI 能看到的数据', txt);
+  var q = typeof LAST_AI_Q === 'string' ? LAST_AI_Q : '';
+  var show = function(){
+    var txt = '';
+    try{
+      txt = (q ? ('提问：' + q + '\n\n') : '') +
+        buildDataContext(q) + '\n\n' +
+        (weatherDigest() || '【天气】未获取：定位失败，且没有设置备用城市');
+    }catch(e){ txt = '生成失败：' + (e && e.message || e); }
+    showTextViewer('AI 能看到的数据', txt);
+  };
+  if(has() && !weatherUsable() && !WEATHER_LOADING){
+    // 先给现有内容，同时后台补天气；不阻塞用户查看
+    show();
+    loadWeather().then(function(){ renderWeatherChip(); renderAiStarter(); });
+  } else show();
 }
 
 function closeAiData(){
@@ -4599,6 +4751,11 @@ window.openConfirm = openConfirm;
 window.openInput = openInput;
 window.loadWeather = loadWeather;
 window.weatherDigest = weatherDigest;
+window.weatherDigestForTest = function(){ return weatherDigest(); };
+window.weatherFresh = weatherFresh;
+window.weatherUsable = weatherUsable;
+window.geoFresh = geoFresh;
+window.aiWeatherLabel = aiWeatherLabel;
 window.healthDigest = healthDigest;
 window.buildDataContext = buildDataContext;
 window.rangeFromQuestion = rangeFromQuestion;
@@ -4633,7 +4790,7 @@ window.setVH = setVH;
 window.__onResume = function(){
   try{
     if(!has() || document.hidden) return;
-    loadWeather().then(function(){ renderWeatherChip(); });
+    loadWeather().then(function(){ renderWeatherChip(); renderAiStarter(); });
   }catch(e){}
 };
 try{

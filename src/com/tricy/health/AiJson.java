@@ -90,8 +90,8 @@ public final class AiJson {
         if (!reasoning.isEmpty()) {
             return "模型只输出了思考过程、没有给出正式回答（这是推理型模型，token 大多花在思考上，"
                  + "finish_reason=" + (finish.isEmpty() ? "无" : finish) + "）。"
-                 + "建议在「我的 → 模型」换成非推理模型（如 deepseek-chat / gpt-4o-mini / qwen-plus 等），"
-                 + "或再问一次。";
+                 + "建议在「AI 问答 → 设置」换成非推理模型（如 deepseek-chat / gpt-4o-mini / qwen-plus 等），"
+                 + "或再问一次。若已把「思考模式」设为关，说明当前接口没有采纳关闭参数。";
         }
         String snippet = body == null ? "" : (body.length() <= maxClip ? body : body.substring(0, maxClip) + "…");
         if ("length".equals(finish)) {
